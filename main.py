@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 import html
 from datetime import datetime
 from vkbottle.bot import Bot, Message
-from vkbottle import DocMessagesUploader, Keyboard, Text
+from vkbottle import DocMessagesUploader
 
 # --- Секреты вынесены в переменные окружения ---
 # Задайте их перед запуском, например:
@@ -126,146 +126,7 @@ BOLD_MAP = str.maketrans(
 def to_bold(text: str) -> str:
     return text.translate(BOLD_MAP)
 
-# --- Интерактивное меню ---
-# Кнопки отправляют короткие текстовые команды; при переходе предыдущее
-# сообщение меню удаляется. Это совместимо с обычными клавиатурами VK.
-last_menu_message = {}
-
-MENU_LABELS = {
-    "👤 Игроки": "players",
-    "🛡️ Модерация": "moderation",
-    "⚖️ Администрирование": "admin",
-    "👑 Руководство": "leaders",
-    "⚜️ Спец. раздел": "special",
-    "❔ Справка": "help",
-    "↩ Главное меню": "main",
-    "✖ Закрыть меню": "close",
-}
-
-
-def normalize_menu_text(value: str) -> str:
-    """Нормализует подписи VK-кнопок: VK может менять emoji/упоминания."""
-    value = (value or "").strip().casefold()
-    # Иногда VK возвращает упоминание сообщества перед текстом кнопки.
-    value = re.sub(r"^@?(?:club|public|event)\d+\s*", "", value)
-    value = re.sub(r"\[(?:club|public|event)\d+\|([^]]+)\]", r"\1", value)
-    # Вариационные селекторы и zero-width символы отличаются на Android/VK.
-    value = value.replace("\ufe0f", "").replace("\u200d", "").replace("\u200b", "")
-    # Для сопоставления оставляем только буквы/цифры и пробелы — emoji не важны.
-    value = "".join(ch if (ch.isalnum() or ch.isspace()) else " " for ch in value)
-    return " ".join(value.split())
-
-
-MENU_LABELS_NORMALIZED = {
-    normalize_menu_text(label): page for label, page in MENU_LABELS.items()
-}
-# Запасные варианты без emoji — на случай, если клиент VK отправит только текст.
-MENU_LABELS_NORMALIZED.update({
-    "игроки": "players",
-    "модерация": "moderation",
-    "администрирование": "admin",
-    "руководство": "leaders",
-    "спец раздел": "special",
-    "специальный раздел": "special",
-    "справка": "help",
-    "главное меню": "main",
-    "закрыть меню": "close",
-})
-
-def make_menu_keyboard(access: int, page: str = "main"):
-    kb = Keyboard(one_time=False)
-    if page == "main":
-        kb.add(Text("👤 Игроки")).add(Text("❔ Справка")).row()
-        if access >= 1:
-            kb.add(Text("🛡️ Модерация"))
-        if access >= 2:
-            kb.add(Text("⚖️ Администрирование"))
-        if access >= 3:
-            kb.row().add(Text("👑 Руководство"))
-        if access >= 4:
-            kb.add(Text("⚜️ Спец. раздел"))
-    else:
-        kb.add(Text("↩ Главное меню")).add(Text("✖ Закрыть меню"))
-    return kb
-
-MENU_PAGES = {
-    "players": (
-        "👤 РАЗДЕЛ ИГРОКОВ",
-        ["+стата [@игрок] — профиль", "+топ — активные участники",
-         "+реп / -реп [@игрок] — репутация", "+ники / +состав — списки",
-         "+онлайн — кто в сети", "+правила и +ссылки — информация"]
-    ),
-    "moderation": (
-        "🛡️ МОДЕРАЦИЯ",
-        ["+ник [@игрок] [ник] — игровой ник", "+мут [@игрок] [время] [причина]",
-         "+пред [@игрок] [причина] — предупреждение",
-         "+заметка [@игрок] [текст] — запись в досье",
-         "+заметки [@игрок] — просмотр досье", "+чекбан [@игрок] — проверка ограничений"]
-    ),
-    "admin": (
-        "⚖️ АДМИНИСТРИРОВАНИЕ",
-        ["+выг [@игрок] [причина] — выговор", "+бан [@игрок] [срок] [причина]",
-         "+срок [@игрок] [дни] — срок должности", "+сроки — список сроков",
-         "+тишина / +антикапс / +антифлуд — переключатели",
-         "+антиссылка / +автоочистка — настройки чата"]
-    ),
-    "leaders": (
-        "👑 РУКОВОДСТВО",
-        ["+гник [@игрок] [ник] — глобальный ник", "+гбан [@игрок] [срок] [причина]",
-         "+гсостав — глобальный состав", "+снятьвсе [@игрок] — сброс наказаний",
-         "+устправила [текст] — изменить правила",
-         "+устссылки [текст] — изменить ссылки"]
-    ),
-    "special": (
-        "⚜️ СПЕЦИАЛЬНЫЙ РАЗДЕЛ",
-        ["+сеть — статистика сети", "+чаты — список бесед",
-         "+заявки — заявки на подключение", "+форумчат / -форумчат — мониторинг",
-         "+форумстатус / +тестфорум — диагностика",
-         "+рассылка [текст] — объявление по сети", "+бэкап — копия базы данных"]
-    ),
-    "help": (
-        "❔ СПРАВКА",
-        ["Выберите раздел кнопками меню.",
-         "+помощь — команды, доступные вашей должности.",
-         "+помощь [команда] — подробности конкретной команды.",
-         "+пинг — состояние и время работы бота."]
-    ),
-}
-
-async def show_menu(peer_id: int, access: int, page: str = "main"):
-    old_id = last_menu_message.get(peer_id)
-    if old_id:
-        try:
-            await bot.api.messages.delete(
-                peer_id=peer_id, message_ids=[old_id], delete_for_all=True
-            )
-        except Exception:
-            pass
-
-    if page == "main":
-        title = "🎛️ ПАНЕЛЬ УПРАВЛЕНИЯ"
-        lines = ["Выбери нужный раздел кнопками ниже.",
-                 "Доступные разделы зависят от твоей должности."]
-    else:
-        title, lines = MENU_PAGES.get(page, MENU_PAGES["help"])
-
-    sent_id = await bot.api.messages.send(
-        peer_id=peer_id,
-        message=ui_box(
-            title,
-            lines,
-            "Нажми «↩ Главное меню» для возврата. Чтобы выполнить команду из списка, отправь её в чат отдельным сообщением."
-            if page != "main" else "Нажми кнопку нужного раздела. Предыдущее меню будет удалено при переходе."
-        ),
-        keyboard=make_menu_keyboard(access, page).get_json(),
-        random_id=0
-    )
-    if isinstance(sent_id, int):
-        last_menu_message[peer_id] = sent_id
-
-
 HELP_DICT = {
-    "меню": "🎛️ +меню — открыть интерактивную панель с кнопками. Старое меню удаляется при переходе.",
     "старт": "🚀 +старт (или /start)\nАктивирует бота в беседе (для создателя чата или 4–5 ранга).",
     "стата": "💎 +стата [@игрок]\nПрофиль игрока: ник, должность, срок, актив и наказания.",
     "ссылки": "🌐 +ссылки (или +форум)\nПоказывает важные ссылки проекта. Изменить: +устссылки [текст]",
@@ -748,30 +609,6 @@ async def handler(m: Message):
         return await m.answer("❌ Заявка на объединение этой беседы отклонена.")
 
 
-    normalized_menu_text = normalize_menu_text(text_raw)
-    menu_label = MENU_LABELS_NORMALIZED.get(normalized_menu_text)
-    menu_command = text_raw.lower() in {"+меню", "/menu", "меню"}
-    if menu_label or menu_command:
-        if not is_chat_active(cid):
-            return await m.answer("Сначала подключи беседу командой +заявка.")
-        _, _, menu_access, _, _, _, _, _, _ = get_user(cid, m.from_id)
-        if menu_label == "close":
-            old_id = last_menu_message.pop(cid, None)
-            if old_id:
-                try:
-                    await bot.api.messages.delete(
-                        peer_id=cid, message_ids=[old_id], delete_for_all=True
-                    )
-                except Exception:
-                    pass
-            return await m.answer("✖ Меню закрыто.")
-        page = "main" if menu_command or menu_label in (None, "main") else menu_label
-        needed = {"moderation": 1, "admin": 2, "leaders": 3, "special": 4}
-        if page in needed and menu_access < needed[page]:
-            return await m.answer("❌ Этот раздел недоступен для вашей должности.")
-        await show_menu(cid, menu_access, page)
-        return
-
     if not is_chat_active(cid):
         if m.action and m.action.type.value == "chat_invite_user" and m.action.member_id and m.action.member_id < 0:
             ok = await auto_assign_owner(cid)
@@ -1002,8 +839,7 @@ async def handler(m: Message):
                     "💾 Владелец: +бэкап — скачать базу данных в ЛС"
                 ]
             ))
-        menu_lines = ["🎛️ +меню — открыть интерактивное меню с кнопками",
-        "👤 +помощь игрок — профиль, ссылки, списки"]
+        menu_lines = ["👤 +помощь игрок — профиль, ссылки, списки"]
         if acc >= 1:
             menu_lines.append("🛡️ +помощь модер — ники, муты, преды, досье")
         if acc >= 2:
