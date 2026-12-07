@@ -8,23 +8,29 @@ import urllib.parse
 import http.cookiejar
 import xml.etree.ElementTree as ET
 import html
-from datetime import datetime
+import logging
+from datetime import datetime, timedelta, timezone
 from vkbottle.bot import Bot, Message
 from vkbottle import DocMessagesUploader
 
-# --- Секреты вынесены в переменные окружения ---
-# Задайте их перед запуском, например:
-#   export VK_BOT_TOKEN="..."
-#   export VK_OWNER_ID="807140123"
-#   export FORUM_COOKIE="xf_csrf=...;xf_user=...;xf_session=..."
-# Если переменная окружения не задана — используется значение по умолчанию ниже
-# (так бот продолжит работать без дополнительной настройки, но хранить токены
-# и куки прямо в коде небезопасно, особенно если файл может куда-то утечь).
+MSK = timezone(timedelta(hours=3))
+
+def moscow_now():
+    """Текущее время Москвы (UTC+3), независимо от часового пояса хостинга."""
+    return datetime.now(MSK)
+
+def moscow_logging_time(timestamp):
+    return datetime.fromtimestamp(timestamp, MSK).timetuple()
+
+# --- Настройки VK ---
+# Используется прежний токен сообщества из исходного файла.
 TOKEN = os.environ.get("VK_BOT_TOKEN", 'vk1.a.wRLD9d0-BY9Oqv4RDMCwnxYHuUInwhyuU1xrgBaNFS_N4cUr0AYRPN9bMFg9Sp8Ft77yW4rrJ8edIjFWFLc7bHWLBnaznu2yaZnRegXulkesm9ylnZEF7XKZic-CCHUwWZ6HerFlnx8-ipesHpqQc0a4GVuOrS3NHBfz-5wzfWEpMnPzFvc2YL2gXV4RasXEFiVO0U5GZJw-RTAKIe_aEA').strip()
 if not TOKEN:
-    raise RuntimeError("Не задан VK_BOT_TOKEN. Укажите токен в переменной окружения.")
+    raise RuntimeError("Не задан токен VK.")
 OWNER_ID = int(os.environ.get("VK_OWNER_ID", "807140123"))
 
+logging.Formatter.converter = moscow_logging_time
+logging.basicConfig(filename="bot_errors.log", level=logging.ERROR, format="%(asctime)s %(levelname)s %(message)s")
 bot = Bot(token=TOKEN)
 doc_uploader = DocMessagesUploader(bot.api)
 conn = sqlite3.connect("rp_manager_network.db")
@@ -133,7 +139,7 @@ HELP_DICT = {
     "ник": "🏷️ +ник [@игрок] [Ник]\nУстанавливает игровой ник участнику в текущей беседе.",
     "гник": "💠 +гник [@игрок] [Ник]\nУстанавливает ник сразу во всех беседах. Снять: -гник @игрок",
     "срок": "⏳ +срок [@игрок] [дни] / -срок [@игрок]\nУстанавливает срок поста (например: +срок @durov 30). Список: +сроки",
-    "приветствие": "✨ +приветствие [текст]\nЗадаёт приветствие. Вкл/выкл: +приветствие_режим [№] | Удалить: -приветствие [№]",
+    "приветствие": "✨ +приветствие [текст]\nЗадаёт приветствие. Вкл: +приветствие_вкл [№] | Выкл: +приветствие_выкл [№] | Переключить: +приветствие_режим [№] | Удалить текст: -приветствие [№]",
     "закреп": "📌 +закреп (ответом на сообщение) / -закреп\nЗакрепляет или открепляет сообщение в беседе."
 }
 HELP_DICT.update({
@@ -172,11 +178,18 @@ def ui_box(title: str, lines: list, footer: str = "") -> str:
     # читается и в узком окне на телефоне, и в широком на ПК, т.к. не зависит
     # от переносов по словам внутри body.
     res = f"【 {to_bold(title)} 】\n┄┄┄┄┄┄┄┄┄┄\n{body}"
-    tail = f"🕐 {datetime.now().strftime('%H:%M')}"
+    tail = f"🕐 {moscow_now().strftime('%H:%M')}"
     if footer:
         tail = f"💡 {footer}\n{tail}"
     res += f"\n\n{tail}"
     return res
+
+
+def global_ui_box(title: str, lines: list, footer: str = "") -> str:
+    """Явно помечает ответ по команде, действующей на всю сеть бесед."""
+    return ui_box(f"🌐 ГЛОБАЛЬНАЯ КОМАНДА · {title}", ["Область действия: вся сеть подключённых бесед", *lines], footer)
+
+
 def parse_duration(token: str):
     m = re.match(r"^(\d+)([мчдmhd]?)$", token.lower())
     if not m:
@@ -351,20 +364,98 @@ def check_ban(cid: int, uid: int):
         else:
             return ("Бан чата", lb_reason, format_left(lb_until, now_ts))
     return None
-def get_target(m: Message, args: list):
-    if m.reply_message:
-        return m.reply_message.from_id
-    target_arg = nth(args, 1)
-    if target_arg:
-        match = re.search(r"\[id(\d+)\|", target_arg)
+def extract_vk_user_id(token: str):
+    """Извлекает ID пользователя из числового ID или стандартной VK-ссылки/упоминания."""
+    if not token:
+        return None
+    patterns = (
+        r"\[id(\d+)\|",                 # [id123|имя]
+        r"^@?id(\d+)$",                    # @id123 / id123
+        r"^https?://(?:www\.)?vk\.com/id(\d+)(?:[/?#].*)?$",
+        r"^https?://(?:www\.)?vk\.com/\[id(\d+)\]$",
+        r"^(\d+)$",
+    )
+    value = token.strip().rstrip(",.;:)")
+    for pattern in patterns:
+        match = re.search(pattern, value, re.IGNORECASE)
         if match:
-            return int(match.group(1))
-        if target_arg.isdigit():
-            return int(target_arg)
+            uid = int(match.group(1))
+            return uid if uid > 0 else None
     return None
 
+
+def get_target(m: Message, args: list):
+    if getattr(m, "reply_message", None):
+        replied_id = getattr(m.reply_message, "from_id", None)
+        if isinstance(replied_id, int) and replied_id > 0:
+            return replied_id
+    for token in args[1:4]:
+        target_id = extract_vk_user_id(token)
+        if target_id:
+            return target_id
+    return None
+
+
+def normalize_command_args(text: str):
+    """Поддерживает обычные фразы для управления приветствием и команды с + / -."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    aliases = [
+        (r"^(?:отключить|выключить|отключи|выключи)\s+приветствие(?:\s+(.*))?$", "+приветствие_выкл"),
+        (r"^(?:включить|включи)\s+приветствие(?:\s+(.*))?$", "+приветствие_вкл"),
+        (r"^(?:переключить|переключи)\s+приветствие(?:\s+(.*))?$", "+приветствие_режим"),
+        (r"^(?:удалить|удали)\s+приветствие(?:\s+(.*))?$", "-приветствие"),
+    ]
+    for pattern, command in aliases:
+        match = re.match(pattern, raw, re.IGNORECASE)
+        if match:
+            tail = (match.group(1) or "").strip()
+            # Удобные формы: «отключить приветствие в чате 2» и «... беседе №2».
+            tail = re.sub(r"^(?:в\s+)?(?:чате?|беседе?)\s*(?:№\s*)?", "", tail, flags=re.IGNORECASE)
+            tail = re.sub(r"^№\s*", "", tail)
+            return [command] + (tail.split() if tail else [])
+    return raw.split()
+
+
+def resolve_chat_target(current_cid: int, args: list, start_index: int = 1):
+    """Возвращает (peer_id, label, оставшиеся_аргументы, удалённая_беседа)."""
+    tail = list(args[start_index:])
+    if tail and tail[0].lower() in ("в", "во"):
+        tail.pop(0)
+    if tail and tail[0].lower() in ("чат", "чате", "беседа", "беседе"):
+        tail.pop(0)
+    if tail and tail[0].lower() in ("номер", "№"):
+        tail.pop(0)
+    if tail:
+        m_num = re.match(r"^(?:№|#)?(\d+)$", tail[0])
+        if m_num:
+            number = int(m_num.group(1))
+            cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
+            chats = cursor.fetchall()
+            if number < 1 or number > len(chats):
+                raise ValueError(f"Неверный номер беседы. В списке сейчас {len(chats)} бесед.")
+            target_cid, target_title = chats[number - 1]
+            return target_cid, f"беседе «{target_title}» (№{number})", tail[1:], True
+    return current_cid, "текущей беседе", tail, False
+
+
+def get_target_access(current_cid: int, user_id: int):
+    """Наивысший ранг пользователя в текущей беседе с учётом глобального ранга."""
+    _, global_access = get_global(user_id)
+    _, _, local_access, *_ = get_user(current_cid, user_id)
+    return max(global_access, local_access)
+
+
+def get_network_access(user_id: int):
+    """Наивысший локальный или глобальный ранг пользователя во всей сети."""
+    _, global_access = get_global(user_id)
+    cursor.execute("SELECT COALESCE(MAX(access), 0) FROM users WHERE user_id = ?", (user_id,))
+    local_access = cursor.fetchone()[0] or 0
+    return max(global_access, local_access)
+
 def get_tail(m: Message, args: list, start: int = 2):
-    return " ".join(args[1:]) if m.reply_message else " ".join(args[start:])
+    return " ".join(args[1:]) if getattr(m, "reply_message", None) else " ".join(args[start:])
 from curl_cffi import requests as cffi_requests
 
 def fetch_forum_topics_sync(rss_url: str):
@@ -509,8 +600,7 @@ async def background_tasks_loop():
                     forum_last_error = ""
         except Exception:
             pass
-@bot.on.chat_message()
-async def handler(m: Message):
+async def process_message(m: Message):
     global forum_watcher_started
     if not forum_watcher_started:
         forum_watcher_started = True
@@ -518,7 +608,7 @@ async def handler(m: Message):
 
     cid = m.peer_id
     text_raw = (m.text or "").strip()
-    args_pre = text_raw.split()
+    args_pre = normalize_command_args(text_raw)
     cmd_pre = first(args_pre).lower()
     _, _, acc_pre, _, _, _, _, _, _ = get_user(cid, m.from_id) if m.from_id > 0 else ("", "", 0, 0, 0, 0, 0, 0, 0)
     if cmd_pre in ["+заявка", "+подключить"]:
@@ -716,7 +806,7 @@ async def handler(m: Message):
     if not m.text:
         return
 
-    args = m.text.strip().split()
+    args = normalize_command_args(m.text or "")
     cmd = first(args).lower()
     if not cmd:
         return
@@ -816,7 +906,7 @@ async def handler(m: Message):
                     "✨ +снятьвсе [@игрок] — очистить все наказания",
                     "🧹 +кикмолчунов — кик тех, у кого 0 сообщений",
                     "👋 +приветствие [текст] — задать приветствие",
-                    "🔄 +приветствие_режим [№] / -приветствие [№]",
+                    "🔄 +приветствие_вкл [№] / +приветствие_выкл [№] / +приветствие_режим [№] / -приветствие [№]",
                     "📖 +устправила / +устссылки [текст]",
                     "📊 +сбросстатистики — обнулить счётчик сообщений",
                     "🎖️ Ранги чата: +модер, +админ, +га, +зга, +снять",
@@ -857,9 +947,9 @@ async def handler(m: Message):
         await m.answer(ui_box("🌐 РЕСУРСЫ И ССЫЛКИ ПРОЕКТА", [links_text]))
 
     elif cmd in ["+новыйгод", "+нг", "/newyear"]:
-        now_dt = datetime.now()
+        now_dt = moscow_now()
         next_year = now_dt.year + 1
-        ny_dt = datetime(next_year, 1, 1, 0, 0, 0)
+        ny_dt = datetime(next_year, 1, 1, 0, 0, 0, tzinfo=MSK)
         diff = ny_dt - now_dt
         await m.answer(ui_box(
             f"🎄 ДО НОВОГО {next_year} ГОДА",
@@ -1014,7 +1104,7 @@ async def handler(m: Message):
             if not rows:
                 return await m.answer("📭 Глобальный состав пуст.")
             res = [f"[{a} ур. | {r}] — [id{u}|Админ]" for u, r, a in rows]
-            return await m.answer(ui_box("🌐 ГЛОБАЛЬНЫЙ СОСТАВ", res))
+            return await m.answer(global_ui_box("ГЛОБАЛЬНЫЙ СОСТАВ", res))
         cursor.execute("SELECT user_id, nickname FROM users WHERE chat_id = ? AND user_id != ?", (cid, OWNER_ID))
         st = []
         for u, n in cursor.fetchall():
@@ -1162,7 +1252,7 @@ async def handler(m: Message):
         if not rows:
             return await m.answer("📭 Глобальный бан-лист пуст.")
         body = [f"[id{u}|Игрок] [{format_left(bu, now)}] — {r}" for u, r, bu in rows]
-        return await m.answer(ui_box("🔥 ГЛОБАЛЬНЫЕ БАНЫ", body))
+        return await m.answer(global_ui_box("ГЛОБАЛЬНЫЕ БАНЫ", body))
 
     elif cmd in ["+чмодер", "+чадмин", "+чга", "+чзга", "+чспец", "+чснять"]:
         if acc < 4:
@@ -1210,7 +1300,7 @@ async def handler(m: Message):
         is_glob = cmd.startswith("+г") and cmd != "+га"
         _, g_acc = get_global(tid)
         _, _, l_acc, _, _, _, _, _, _ = get_user(cid, tid)
-        t_acc = g_acc if is_glob else l_acc
+        t_acc = get_network_access(tid) if is_glob else max(g_acc, l_acc)
         if t_acc >= acc and m.from_id != OWNER_ID:
             return await m.answer("❌ Нельзя изменить ранг равного или старшего.")
         rmap = {"модер": (1, "Модератор"), "админ": (2, "Администратор"), "га": (3, "ГА/ЗГА"), "зга": (3, "ГА/ЗГА"), "спец": (4, "Спец. адм"), "снять": (0, "Участник")}
@@ -1219,38 +1309,60 @@ async def handler(m: Message):
         if lvl >= acc and m.from_id != OWNER_ID:
             return await m.answer("❌ Можно выдавать ранг только ниже своего.")
         if is_glob:
-            cursor.execute("INSERT OR REPLACE INTO global_staff VALUES (?, ?, ?)", (tid, title, lvl))
             if lvl == 0:
-                cursor.execute("UPDATE users SET access = 0, role_name = 'Участник' WHERE user_id = ?", (tid,))
+                cursor.execute("DELETE FROM global_staff WHERE user_id = ?", (tid,))
+            else:
+                cursor.execute("INSERT OR REPLACE INTO global_staff (user_id, role_name, access) VALUES (?, ?, ?)", (tid, title, lvl))
         else:
             cursor.execute("UPDATE users SET access = ?, role_name = ? WHERE chat_id = ? AND user_id = ?", (lvl, title, cid, tid))
         conn.commit()
-        await m.answer(ui_box("🎖️ НАЗНАЧЕНИЕ РАНГА", [f"Игрок: [id{tid}|участник]", f"Роль: {title} ({lvl} ур.)"]))
-        await send_log(f"[id{m.from_id}|Админ] выдал ранг {title} ({lvl} ур.) игроку [id{tid}|участнику].")
+        if is_glob:
+            lines = [f"Игрок: [id{tid}|участник]", f"Глобальная роль: {title} ({lvl} ур.)"]
+            if lvl == 0:
+                lines.append("Локальные должности в отдельных беседах сохранены.")
+            response = global_ui_box("НАЗНАЧЕНИЕ ГЛОБАЛЬНОГО РАНГА", lines)
+            log_scope = "глобальный"
+        else:
+            response = ui_box("🎖️ НАЗНАЧЕНИЕ РАНГА В БЕСЕДЕ", [f"Игрок: [id{tid}|участник]", f"Роль: {title} ({lvl} ур.)"])
+            log_scope = "локальный"
+        await m.answer(response)
+        await send_log(f"[id{m.from_id}|Админ] выдал {log_scope} ранг {title} ({lvl} ур.) игроку [id{tid}|участнику].")
 
     elif cmd in ["+бан", "-бан", "+гбан", "-гбан", "+гкик"]:
-        req = 3 if cmd.startswith(("+г", "-г")) else 2
+        is_global_action = cmd in ["+гбан", "-гбан", "+гкик"]
+        req = 3 if is_global_action else 2
         if acc < req:
             return await m.answer(f"❌ Нужен {req}+ ур.")
         tid = get_target(m, args)
         if not tid:
-            return await m.answer("⚠️ Укажите игрока.")
-        if cmd == "-бан":
-            cursor.execute("DELETE FROM local_bans WHERE chat_id = ? AND user_id = ?", (cid, tid))
-            conn.commit()
-            return await m.answer(f"✅ Локальный бан снят с [id{tid}|участника].")
-        if cmd == "-гбан":
+            return await m.answer("⚠️ Укажите игрока: упоминанием, ID или ответом на его сообщение.")
+        if tid == OWNER_ID:
+            return await m.answer("❌ Нельзя применить меру к владельцу бота.")
+
+        if cmd in ["-бан", "-гбан"]:
+            unban_access = get_network_access(tid) if cmd == "-гбан" else get_target_access(cid, tid)
+            if unban_access >= acc and m.from_id != OWNER_ID:
+                return await m.answer("❌ Нельзя снимать наказание с администратора равного или более высокого ранга.")
+            if cmd == "-бан":
+                cursor.execute("DELETE FROM local_bans WHERE chat_id = ? AND user_id = ?", (cid, tid))
+                conn.commit()
+                if cursor.rowcount:
+                    return await m.answer(f"✅ Локальный бан снят с [id{tid}|участника].")
+                return await m.answer("ℹ️ У игрока не было локального бана в этой беседе.")
             cursor.execute("DELETE FROM global_bans WHERE user_id = ?", (tid,))
             conn.commit()
-            return await m.answer(f"✅ Глобальный бан снят с [id{tid}|участника].")
-        _, g_acc = get_global(tid)
-        _, _, l_acc, _, _, _, _, _, _ = get_user(cid, tid)
-        t_acc = g_acc if req == 3 else l_acc
-        if tid == OWNER_ID or (t_acc >= acc and m.from_id != OWNER_ID):
-            return await m.answer("❌ Нельзя применить к этому админу.")
+            if cursor.rowcount:
+                await send_log(f"[id{m.from_id}|Админ] снял глобальный бан с [id{tid}|игрока].")
+                return await m.answer(global_ui_box("ГЛОБАЛЬНЫЙ БАН СНЯТ", [f"Игрок: [id{tid}|участник]", "Глобальный запрет удалён из базы."]))
+            return await m.answer(global_ui_box("ГЛОБАЛЬНЫЙ БАН", ["У игрока не было активной глобальной записи о бане."]))
+
+        target_access = get_network_access(tid) if is_global_action else get_target_access(cid, tid)
+        if target_access >= acc and m.from_id != OWNER_ID:
+            return await m.answer("❌ Нельзя применить меру к администратору равного или более высокого ранга.")
         if await check_anti_sliv(cid, m.chat_id, m.from_id):
             return
-        idx_start = 1 if m.reply_message else 2
+
+        idx_start = 1 if getattr(m, "reply_message", None) else 2
         ban_until = 0
         dur_label = "Навсегда"
         dur_token = nth(args, idx_start)
@@ -1261,36 +1373,48 @@ async def handler(m: Message):
                 ban_until = now + b_sec
                 dur_label = b_txt
                 idx_start += 1
-        reason = " ".join(args[idx_start:]) or "Не указана"
+        reason = " ".join(args[idx_start:]).strip() or "Не указана"
+
         if cmd == "+бан":
-            cursor.execute("INSERT OR REPLACE INTO local_bans VALUES (?, ?, ?, ?)", (cid, tid, reason, ban_until))
+            cursor.execute("INSERT OR REPLACE INTO local_bans (chat_id, user_id, reason, ban_until) VALUES (?, ?, ?, ?)", (cid, tid, reason, ban_until))
             cursor.execute("UPDATE users SET access = 0, role_name = 'Участник', nickname = 'Не установлен' WHERE chat_id = ? AND user_id = ?", (cid, tid))
             conn.commit()
-            await m.answer(ui_box("⛔ БАН В ЧАТЕ", [f"Игрок: [id{tid}|участник]", f"Срок: {dur_label}", f"Причина: {reason}"]))
+            removed = False
+            remove_error = ""
             try:
                 await bot.api.messages.remove_chat_user(chat_id=m.chat_id, member_id=tid)
-            except Exception:
-                pass
+                removed = True
+            except Exception as exc:
+                remove_error = str(exc)
+            lines = [f"Игрок: [id{tid}|участник]", f"Срок: {dur_label}", f"Причина: {reason}", "Бан записан в базе беседы."]
+            lines.append("Игрок исключён из беседы ✅" if removed else "Не удалось исключить игрока автоматически. Проверьте права бота.")
+            if remove_error:
+                logging.error("Local ban remove_chat_user failed: %s", remove_error)
+            await m.answer(ui_box("⛔ БАН В БЕСЕДЕ", lines))
         else:
             if cmd == "+гбан":
-                cursor.execute("INSERT OR REPLACE INTO global_bans VALUES (?, ?, ?)", (tid, reason, ban_until))
+                cursor.execute("INSERT OR REPLACE INTO global_bans (user_id, reason, ban_until) VALUES (?, ?, ?)", (tid, reason, ban_until))
             cursor.execute("DELETE FROM global_staff WHERE user_id = ?", (tid,))
             cursor.execute("UPDATE users SET access = 0, role_name = 'Участник', nickname = 'Не установлен' WHERE user_id = ?", (tid,))
             conn.commit()
             cursor.execute("SELECT chat_id FROM known_chats")
             chats = cursor.fetchall()
-            k = 0
-            for (pid,) in chats:
+            removed = 0
+            failed = 0
+            for (peer_id,) in chats:
+                chat_id = peer_id - 2000000000 if peer_id >= 2000000000 else peer_id
                 try:
-                    await bot.api.messages.remove_chat_user(chat_id=pid - 2000000000, member_id=tid)
-                    k += 1
+                    await bot.api.messages.remove_chat_user(chat_id=chat_id, member_id=tid)
+                    removed += 1
                 except Exception:
-                    pass
-            info = [f"Игрок: [id{tid}|участник] ({k}/{len(chats)} чатов)", f"Причина: {reason}"]
+                    failed += 1
+            action_title = "ГЛОБАЛЬНЫЙ БАН" if cmd == "+гбан" else "ГЛОБАЛЬНОЕ ИСКЛЮЧЕНИЕ"
+            lines = [f"Игрок: [id{tid}|участник]", f"Успешно исключён: {removed} из {len(chats)} бесед", f"Не удалось: {failed}", f"Причина: {reason}"]
             if cmd == "+гбан":
-                info.insert(1, f"Срок: {dur_label}")
-            await m.answer(ui_box(f"🔥 ГЛОБАЛЬНАЯ МЕРА ({cmd})", info))
-        await send_log(f"[id{m.from_id}|Админ] применил {cmd} ({dur_label}) к [id{tid}|игроку]. Причина: {reason}")
+                lines.insert(1, f"Срок: {dur_label}")
+                lines.append("Глобальный запрет действует и при последующих попытках входа в подключённые беседы.")
+            await m.answer(global_ui_box(action_title, lines))
+        await send_log(f"[id{m.from_id}|Админ] применил ГЛОБАЛЬНУЮ меру {cmd} ({dur_label}) к [id{tid}|игроку]. Причина: {reason}")
     elif cmd in ["+ник", "/snick", "+снятьник", "+гник", "-гник", "+гснятьник", "+мут", "-мут"]:
         is_glob_nick = cmd in ["+гник", "-гник", "+гснятьник"]
         req = 3 if is_glob_nick else 1
@@ -1303,8 +1427,8 @@ async def handler(m: Message):
         if cmd in ["-гник", "+гснятьник"]:
             cursor.execute("UPDATE users SET nickname = 'Не установлен' WHERE user_id = ?", (tid,))
             conn.commit()
-            await send_log(f"[id{m.from_id}|Админ] сбросил глобальный ник [id{tid}|игроку].")
-            return await m.answer(f"💠 Глобальный ник сброшен для [id{tid}|игрока] во всех беседах.")
+            await send_log(f"[id{m.from_id}|Админ] сбросил глобальный ник [id{tid}|игроку] во всей сети.")
+            return await m.answer(global_ui_box("ГЛОБАЛЬНЫЙ НИК СБРОШЕН", [f"Игрок: [id{tid}|участник]", "Ник очищен во всех подключённых беседах."]))
         if cmd == "+гник":
             nn = get_tail(m, args, 2)
             if not nn:
@@ -1315,7 +1439,7 @@ async def handler(m: Message):
                 cursor.execute("INSERT INTO users (chat_id, user_id, nickname) VALUES (?, ?, ?) ON CONFLICT(chat_id, user_id) DO UPDATE SET nickname = ?", (chat_item, tid, nn, nn))
             conn.commit()
             await send_log(f"[id{m.from_id}|Админ] установил глобальный ник «{nn}» [id{tid}|игроку].")
-            return await m.answer(ui_box("💠 ГЛОБАЛЬНЫЙ НИК", [f"Игрок: [id{tid}|участник]", f"Новый ник: {nn}", f"Обновлено бесед: {len(all_chats)}"]))
+            return await m.answer(global_ui_box("ГЛОБАЛЬНЫЙ НИК УСТАНОВЛЕН", [f"Игрок: [id{tid}|участник]", f"Новый ник: {nn}", f"Обновлено бесед: {len(all_chats)}"]))
         if cmd == "+снятьник":
             cursor.execute("UPDATE users SET nickname = 'Не установлен' WHERE chat_id = ? AND user_id = ?", (cid, tid))
             conn.commit()
@@ -1327,6 +1451,8 @@ async def handler(m: Message):
             cursor.execute("UPDATE users SET nickname = ? WHERE chat_id = ? AND user_id = ?", (nn, cid, tid))
             conn.commit()
             return await m.answer(f"✅ Ник установлен: {nn}")
+        if get_target_access(cid, tid) >= acc and m.from_id != OWNER_ID:
+            return await m.answer("❌ Нельзя менять наказания администратора равного или более высокого ранга.")
         if cmd == "-мут":
             cursor.execute("UPDATE users SET mute_until = 0 WHERE chat_id = ? AND user_id = ?", (cid, tid))
             conn.commit()
@@ -1352,10 +1478,13 @@ async def handler(m: Message):
         if not tid:
             return await m.answer("⚠️ Укажите игрока.")
         tn, _, _, tw, tp, _, _, _, _ = get_user(cid, tid)
+        if get_target_access(cid, tid) >= acc and m.from_id != OWNER_ID:
+            return await m.answer("❌ Нельзя менять наказания администратора равного или более высокого ранга.")
         if cmd == "+снятьвсе":
             cursor.execute("UPDATE users SET warns = 0, preds = 0, mute_until = 0 WHERE chat_id = ? AND user_id = ?", (cid, tid))
+            cursor.execute("DELETE FROM local_bans WHERE chat_id = ? AND user_id = ?", (cid, tid))
             conn.commit()
-            return await m.answer(f"✨ Все наказания сняты с [id{tid}|игрока].")
+            return await m.answer(ui_box("✨ НАКАЗАНИЯ СНЯТЫ", [f"Игрок: [id{tid}|участник]", "Сняты преды, выговоры, мут и локальный бан этой беседы.", "Глобальные наказания не затрагивались."]))
         if cmd in ["-пред", "-выг", "/unwarn"]:
             if cmd == "-пред":
                 cursor.execute("UPDATE users SET preds = ? WHERE chat_id = ? AND user_id = ?", (max(0, tp - 1), cid, tid))
@@ -1374,11 +1503,14 @@ async def handler(m: Message):
         if tw >= 3:
             cursor.execute("UPDATE users SET warns = 0, preds = 0, access = 0, role_name = 'Участник', nickname = 'Не установлен' WHERE chat_id = ? AND user_id = ?", (cid, tid))
             conn.commit()
-            await m.answer(ui_box("🚫 ИСКЛЮЧЕНИЕ (3/3 ВЫГОВОРОВ)", [f"Игрок: [id{tid}|{tn}]", f"Причина: {reason}", "Статус: Роль и ник сброшены"]))
+            removed = False
             try:
                 await bot.api.messages.remove_chat_user(chat_id=m.chat_id, member_id=tid)
-            except Exception:
-                pass
+                removed = True
+            except Exception as exc:
+                logging.error("Auto-kick after 3 warns failed: %s", exc)
+            status = "Исключён из беседы ✅" if removed else "Роль и ник сброшены, но исключить из беседы не удалось — проверьте права бота."
+            await m.answer(ui_box("🚫 3/3 ВЫГОВОРОВ", [f"Игрок: [id{tid}|{tn}]", f"Причина: {reason}", status]))
         else:
             cursor.execute("UPDATE users SET warns = ?, preds = ? WHERE chat_id = ? AND user_id = ?", (tw, tp, cid, tid))
             conn.commit()
@@ -1416,12 +1548,17 @@ async def handler(m: Message):
             reason = get_tail(m, args, 2) or "Не указана"
             cursor.execute("UPDATE users SET access = 0, role_name = 'Участник', nickname = 'Не установлен', warns = 0, preds = 0 WHERE chat_id = ? AND user_id = ?", (cid, tid))
             conn.commit()
-            await m.answer(ui_box("👢 ИСКЛЮЧЕНИЕ ИЗ ЧАТА", [f"Игрок: [id{tid}|участник]", f"Причина: {reason}", "Статус: Роль и ник сняты"]))
+            removed = False
+            remove_error = ""
             try:
                 await bot.api.messages.remove_chat_user(chat_id=m.chat_id, member_id=tid)
-            except Exception:
-                pass
-            await send_log(f"[id{m.from_id}|Админ] исключил [id{tid}|игрока] (роль и ник сброшены). Причина: {reason}")
+                removed = True
+            except Exception as exc:
+                remove_error = str(exc)
+                logging.error("Kick failed: %s", exc)
+            status = "Игрок исключён ✅" if removed else "Роль и ник сброшены, но исключить игрока не удалось. Проверьте права бота."
+            await m.answer(ui_box("👢 ИСКЛЮЧЕНИЕ ИЗ БЕСЕДЫ", [f"Игрок: [id{tid}|участник]", f"Причина: {reason}", status]))
+            await send_log(f"[id{m.from_id}|Админ] выполнил кик [id{tid}|игрока]. Успех исключения: {removed}. Причина: {reason}. {remove_error}")
         elif cmd == "+кикмолчунов":
             mem = await bot.api.messages.get_conversation_members(peer_id=cid)
             k = 0
@@ -1453,9 +1590,28 @@ async def handler(m: Message):
         elif cmd == "+созыв":
             mem = await bot.api.messages.get_conversation_members(peer_id=cid)
             tags = [f"[id{i.member_id}|•]" for i in mem.items if i.member_id > 0]
-            await m.answer(f"📢 Внимание! {' '.join(args[1:]) or 'Общий сбор!'}\n" + "".join(tags))
+            await m.answer(f"📢 Внимание! {' '.join(args[1:]) or 'Общий сбор!'}\n" + " ".join(tags))
         elif cmd == "+очистить":
-            await m.answer("🧹 Чат очищен.\n" + "\n" * 25 + "✨ Продолжаем общение!")
+            count_token = nth(args, 1)
+            if count_token and not count_token.isdigit():
+                return await m.answer("⚠️ Укажите количество сообщений от 1 до 100. Пример: +очистить 30")
+            limit = max(1, min(100, int(count_token))) if count_token else 30
+            try:
+                history = await bot.api.messages.get_history(peer_id=cid, count=limit + 1)
+                history_items = getattr(history, "items", []) or []
+                cmids = []
+                for item in history_items:
+                    cmid = getattr(item, "conversation_message_id", None)
+                    if cmid and cmid != m.conversation_message_id:
+                        cmids.append(cmid)
+                cmids = cmids[:limit]
+                if not cmids:
+                    return await m.answer("ℹ️ В истории нет сообщений для удаления.")
+                await bot.api.messages.delete(peer_id=cid, cmids=cmids, delete_for_all=True)
+                return await m.answer(ui_box("🧹 ОЧИСТКА БЕСЕДЫ", [f"Запрошено к удалению: {len(cmids)} последних сообщений.", "Сообщение с командой не удалялось."], "Количество ограничено 100 сообщениями за один запуск."))
+            except Exception as exc:
+                logging.exception("Chat cleanup failed")
+                return await m.answer("⚠️ VK не разрешил удалить историю. Проверьте права бота и возможность удаления сообщений в беседе.")
         elif cmd == "+инфочат":
             cursor.execute("SELECT COUNT(*) FROM users WHERE chat_id = ?", (cid,))
             (u_c,) = cursor.fetchone()
@@ -1471,13 +1627,13 @@ async def handler(m: Message):
                     f"Автоочистка: {'Вкл' if aclean_sys else 'Выкл'} | Антислив: Вкл"
                 ]
             ))
-    elif cmd in ["+приветствие", "+приветствие_режим", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+бэкап"]:
+    elif cmd in ["+приветствие", "+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+бэкап"]:
         if cmd == "+бэкап":
             if m.from_id != OWNER_ID:
                 return await m.answer("❌ Команда доступна только владельцу бота.")
             conn.commit()
             try:
-                doc = await doc_uploader.upload(file_source="rp_manager_network.db", peer_id=cid, title=f"backup_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.db")
+                doc = await doc_uploader.upload(file_source="rp_manager_network.db", peer_id=cid, title=f"backup_{moscow_now().strftime('%Y-%m-%d_%H-%M')}.db")
                 await bot.api.messages.send(peer_id=OWNER_ID, message="💾 Резервная копия базы данных успешно создана!", attachment=doc, random_id=0)
                 return await m.answer("✅ Файл базы данных отправлен вам в личные сообщения.")
             except Exception as e:
@@ -1487,39 +1643,43 @@ async def handler(m: Message):
         if acc < req:
             return await m.answer(f"❌ Нужен {req}+ ур.")
 
-        if cmd == "+приветствие_режим":
-            target_cid, target_label, num_str = cid, "текущей беседе", nth(args, 1)
-            if num_str.isdigit():
-                if acc < 4:
-                    return await m.answer("❌ Управление чужим чатом по номеру доступно с 4+ ур.")
-                num = int(num_str)
-                cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
-                rows = cursor.fetchall()
-                if num < 1 or num > len(rows):
-                    return await m.answer(f"⚠️ Неверный номер. В списке «+чаты» сейчас бесед: {len(rows)}.")
-                target_cid, target_title = nth(rows, num - 1)
-                target_label = f"беседе «{target_title}» (№{num})"
-            nv = 0 if nth(get_chat_settings(target_cid), 2, 1) == 1 else 1
-            cursor.execute("UPDATE chat_settings SET welcome_enabled = ? WHERE chat_id = ?", (nv, target_cid))
-            conn.commit()
-            return await m.answer(f"✨ Приветствие в {target_label}: {'Включено ✅' if nv == 1 else 'Отключено ❌'}")
-
-        if cmd == "-приветствие":
-            target_cid, target_label, num_str = cid, "текущей беседе", nth(args, 1)
-            if num_str.isdigit():
-                if acc < 4:
-                    return await m.answer("❌ Управление чужим чатом по номеру доступно с 4+ ур.")
-                num = int(num_str)
-                cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
-                rows = cursor.fetchall()
-                if num < 1 or num > len(rows):
-                    return await m.answer(f"⚠️ Неверный номер. В списке «+чаты» сейчас бесед: {len(rows)}.")
-                target_cid, target_title = nth(rows, num - 1)
-                target_label = f"беседе «{target_title}» (№{num})"
+        if cmd in ["+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие"]:
+            try:
+                target_cid, target_label, remaining, remote_chat = resolve_chat_target(cid, args, 1)
+            except ValueError as exc:
+                return await m.answer(f"⚠️ {exc}")
+            if remote_chat and acc < 4:
+                return await m.answer("❌ Управлять приветствием в другой беседе можно с 4+ ур. Укажите номер из списка «+чаты».")
             get_chat_settings(target_cid)
-            cursor.execute("UPDATE chat_settings SET welcome_text = '', welcome_enabled = 0 WHERE chat_id = ?", (target_cid,))
+            if cmd == "+приветствие_режим":
+                current_enabled = get_chat_settings(target_cid)[2]
+                new_enabled = 0 if current_enabled == 1 else 1
+            elif cmd == "+приветствие_вкл":
+                new_enabled = 1
+            else:
+                new_enabled = 0
+            cursor.execute("UPDATE chat_settings SET welcome_enabled = ? WHERE chat_id = ?", (new_enabled, target_cid))
+            if cmd == "-приветствие":
+                cursor.execute("UPDATE chat_settings SET welcome_text = '' WHERE chat_id = ?", (target_cid,))
             conn.commit()
-            return await m.answer(f"🗑️ Приветствие в {target_label} полностью удалено и отключено.")
+            status = "ВКЛЮЧЕНО ✅" if new_enabled else "ОТКЛЮЧЕНО ❌"
+            extra = " Текст приветствия удалён." if cmd == "-приветствие" else " Текст сохранён и появится снова после включения." if not new_enabled else ""
+            return await m.answer(ui_box("⚙️ НАСТРОЙКА ПРИВЕТСТВИЯ", [f"Беседа: {target_label}", f"Статус: {status}{extra}"], "Новые приглашённые больше не получат приветствие, пока режим выключен."))
+
+        if cmd == "+приветствие":
+            try:
+                target_cid, target_label, remaining, remote_chat = resolve_chat_target(cid, args, 1)
+            except ValueError as exc:
+                return await m.answer(f"⚠️ {exc}")
+            if remote_chat and acc < 4:
+                return await m.answer("❌ Изменять текст приветствия в другой беседе можно с 4+ ур.")
+            txt = " ".join(remaining).strip()
+            if not txt:
+                return await m.answer("⚠️ Введите текст. Пример: +приветствие Добро пожаловать! Или: +приветствие 2 Добро пожаловать!")
+            get_chat_settings(target_cid)
+            cursor.execute("UPDATE chat_settings SET welcome_text = ?, welcome_enabled = 1 WHERE chat_id = ?", (txt, target_cid))
+            conn.commit()
+            return await m.answer(ui_box("✅ ПРИВЕТСТВИЕ ОБНОВЛЕНО", [f"Беседа: {target_label}", "Новое приветствие сохранено.", "Режим приветствия включён."]))
 
         if cmd == "+сбросстатистики":
             cursor.execute("UPDATE users SET msgs = 0 WHERE chat_id = ?", (cid,))
@@ -1586,16 +1746,12 @@ async def handler(m: Message):
             else:
                 cursor.execute("INSERT OR REPLACE INTO bot_blacklist VALUES (?, ?)", (tid, "ЧС бота"))
             conn.commit()
-            return await m.answer(f"🚫 ЧС бота обновлён для [id{tid}|игрока].")
+            return await m.answer(global_ui_box("ЧЁРНЫЙ СПИСОК БОТА ОБНОВЛЁН", [f"Игрок: [id{tid}|участник]", "Ограничение действует во всех беседах сети."]))
 
         txt = " ".join(args[1:])
         if not txt:
             return await m.answer("⚠️ Введите текст.")
-        if cmd == "+приветствие":
-            cursor.execute("UPDATE chat_settings SET welcome_text = ?, welcome_enabled = 1 WHERE chat_id = ?", (txt, cid))
-            conn.commit()
-            await m.answer("✅ Приветствие обновлено и включено.")
-        elif cmd == "+устправила":
+        if cmd == "+устправила":
             cursor.execute("UPDATE chat_settings SET rules_text = ? WHERE chat_id = ?", (txt, cid))
             conn.commit()
             await m.answer("✅ Правила обновлены.")
@@ -1613,6 +1769,21 @@ async def handler(m: Message):
                     s += 1
                 except Exception:
                     pass
-            await m.answer(f"✅ Отправлено в {s} из {len(chats)} чатов.")
+            await m.answer(global_ui_box("ГЛОБАЛЬНАЯ РАССЫЛКА", [f"Успешно отправлено: {s} из {len(chats)} бесед.", f"Не доставлено: {len(chats) - s}."]))
+    else:
+        if cmd.startswith(("+", "-", "/", "!")):
+            return await m.answer(f"❓ Команда «{cmd}» не найдена. Напишите +помощь для списка доступных команд.")
+
+
+@bot.on.chat_message()
+async def handler(m: Message):
+    try:
+        await process_message(m)
+    except Exception:
+        logging.exception("Unhandled error while processing VK message")
+        try:
+            await m.answer("⚠️ Команда не выполнена из-за внутренней ошибки. Ошибка записана в bot_errors.log; проверьте права бота и настройки команды.")
+        except Exception:
+            pass
 
 bot.run()
