@@ -9,6 +9,8 @@ import http.cookiejar
 import xml.etree.ElementTree as ET
 import html
 import logging
+import logging.handlers
+import sys
 import shutil
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -31,60 +33,121 @@ if not TOKEN:
     raise RuntimeError("Не задан токен VK.")
 OWNER_ID = int(os.environ.get("VK_OWNER_ID", "807140123"))
 
+# Надёжное логирование по Москве. Не присваиваем обычную функцию
+# в logging.Formatter.converter без staticmethod: иначе Python может
+# передать self как первый аргумент и сломать сам вывод ошибки.
 logging.Formatter.converter = staticmethod(moscow_logging_time)
-logging.basicConfig(filename="bot_errors.log", level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
+
+class MoscowFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.fromtimestamp(record.created, MSK)
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.strftime("%Y-%m-%d %H:%M:%S") + f",{int(record.msecs):03d}"
+
+_log_format = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+_log_formatter = MoscowFormatter(_log_format)
+_root_logger = logging.getLogger()
+_root_logger.setLevel(logging.INFO)
+
+# Перенастраиваем корневой логгер так, чтобы BotHost показывал сообщение
+# в «Логах работы», а полный traceback сохранялся в bot_errors.log.
+for _old_handler in list(_root_logger.handlers):
+    _root_logger.removeHandler(_old_handler)
+    try:
+        _old_handler.close()
+    except Exception:
+        pass
+
+_log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_errors.log")
+_file_handler = logging.handlers.RotatingFileHandler(
+    _log_file, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+)
+_file_handler.setLevel(logging.INFO)
+_file_handler.setFormatter(_log_formatter)
+
+_console_handler = logging.StreamHandler(sys.stdout)
+_console_handler.setLevel(logging.INFO)
+_console_handler.setFormatter(_log_formatter)
+
+_root_logger.addHandler(_file_handler)
+_root_logger.addHandler(_console_handler)
+logging.info("Логирование запущено. Время: Москва (UTC+3).")
+
+# VKBottle уже повторяет Long Poll при asyncio.TimeoutError / проблемах соединения.
+# Если сообщения об ошибке повторяются постоянно, проверьте исходящее соединение
+# хостинга с api.vk.com: код не может обойти сетевую блокировку провайдера.
 bot = Bot(token=TOKEN)
 doc_uploader = DocMessagesUploader(bot.api)
-# Храним базу в постоянном месте рядом со скриптом, а не в случайной
-# текущей рабочей папке хостинга. При необходимости можно задать BOT_DB_PATH.
+# База должна оставаться совместимой с исходным main (4).py:
+# первоначально она создавалась по относительному пути
+# sqlite3.connect("rp_manager_network.db"), то есть в рабочей папке BotHost.
+# В нескольких обновлениях путь менялся, поэтому сначала ищем уже существующую
+# базу в обеих возможных папках и выбираем ту, где сохранено больше данных.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _db_setting = os.environ.get("BOT_DB_PATH", "").strip()
+
+def _database_score(path: str):
+    """Оценка существующей SQLite-базы: сначала подключённые чаты, затем данные."""
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return (-1, -1)
+    probe = None
+    try:
+        probe = sqlite3.connect(path, timeout=5)
+        tables = {
+            row[0] for row in probe.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        chat_count = 0
+        total_rows = 0
+        for table in (
+            "known_chats", "users", "global_staff", "chat_settings",
+            "chat_requests", "local_bans", "global_bans", "user_notes",
+            "bot_config", "bot_blacklist"
+        ):
+            if table in tables:
+                count = int(probe.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+                total_rows += count
+                if table == "known_chats":
+                    chat_count = count
+        return (chat_count, total_rows)
+    except Exception:
+        logging.exception("Cannot inspect database candidate: %s", path)
+        return (-1, -1)
+    finally:
+        if probe is not None:
+            probe.close()
+
 if _db_setting:
     DB_PATH = _db_setting if os.path.isabs(_db_setting) else os.path.join(BASE_DIR, _db_setting)
+    DB_PATH = os.path.abspath(DB_PATH)
 else:
-    DB_PATH = os.path.join(BASE_DIR, "rp_manager_network.db")
+    _cwd_db_path = os.path.abspath("rp_manager_network.db")
+    _script_db_path = os.path.join(BASE_DIR, "rp_manager_network.db")
+    _db_candidates = []
+    for _candidate in dict.fromkeys((_cwd_db_path, _script_db_path)):
+        _score = _database_score(_candidate)
+        if _score != (-1, -1):
+            # При равном количестве данных предпочтение рабочей папке:
+            # именно там лежала база исходной версии бота.
+            _cwd_preference = 1 if os.path.realpath(_candidate) == os.path.realpath(_cwd_db_path) else 0
+            _db_candidates.append((_score[0], _score[1], _cwd_preference, _candidate))
+    if _db_candidates:
+        _db_candidates.sort(reverse=True)
+        DB_PATH = _db_candidates[0][3]
+        if len(_db_candidates) > 1:
+            logging.warning(
+                "Found multiple database files. Selected %s; candidates=%s",
+                DB_PATH,
+                [(x[3], x[0], x[1]) for x in _db_candidates]
+            )
+    else:
+        # Совпадает с путём, который использовала самая первая версия.
+        DB_PATH = _cwd_db_path
 
-# Если старая версия создала базу относительно текущей папки запуска,
-# переносим её SQLite-backup API (без копирования незавершённых транзакций).
-_legacy_db_path = os.path.abspath("rp_manager_network.db")
-if os.path.realpath(_legacy_db_path) != os.path.realpath(DB_PATH) and os.path.isfile(_legacy_db_path):
-    try:
-        target_score = 0
-        if os.path.isfile(DB_PATH) and os.path.getsize(DB_PATH) > 0:
-            _target_probe = sqlite3.connect(DB_PATH, timeout=10)
-            try:
-                for _table in ("known_chats", "users", "global_staff", "bot_config"):
-                    try:
-                        target_score += _target_probe.execute(f"SELECT COUNT(*) FROM {_table}").fetchone()[0]
-                    except sqlite3.Error:
-                        pass
-            finally:
-                _target_probe.close()
-        legacy_score = 0
-        _legacy_probe = sqlite3.connect(_legacy_db_path, timeout=10)
-        try:
-            for _table in ("known_chats", "users", "global_staff", "bot_config"):
-                try:
-                    legacy_score += _legacy_probe.execute(f"SELECT COUNT(*) FROM {_table}").fetchone()[0]
-                except sqlite3.Error:
-                    pass
-            if legacy_score > target_score:
-                os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-                _target_db = sqlite3.connect(DB_PATH, timeout=10)
-                try:
-                    _legacy_probe.backup(_target_db)
-                    _target_db.commit()
-                finally:
-                    _target_db.close()
-                logging.warning("Database migrated from legacy path %s to %s", _legacy_db_path, DB_PATH)
-        finally:
-            _legacy_probe.close()
-    except Exception:
-        logging.exception("Could not migrate legacy database; the original file was left untouched")
-        if not os.path.exists(DB_PATH):
-            DB_PATH = _legacy_db_path
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 
-os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 BACKUP_DIR = os.path.join(os.path.dirname(DB_PATH), "backups")
 conn = sqlite3.connect(DB_PATH, timeout=30)
 conn.execute("PRAGMA busy_timeout = 30000")
@@ -120,6 +183,7 @@ forum_next_attempt_ts = 0
 forum_last_ok_ts = 0
 forum_last_error = ""
 cursor.execute("CREATE TABLE IF NOT EXISTS known_chats (chat_id INTEGER PRIMARY KEY, title TEXT DEFAULT 'Беседа проекта')")
+cursor.execute("CREATE TABLE IF NOT EXISTS pending_chats (chat_id INTEGER PRIMARY KEY, title TEXT DEFAULT 'Беседа ожидает активации', added_at INTEGER DEFAULT 0)")
 cursor.execute("CREATE TABLE IF NOT EXISTS chat_requests (chat_id INTEGER PRIMARY KEY, requester_id INTEGER, title TEXT, created_at INTEGER)")
 cursor.execute("CREATE TABLE IF NOT EXISTS global_staff (user_id INTEGER PRIMARY KEY, role_name TEXT DEFAULT 'Участник', access INTEGER DEFAULT 0)")
 cursor.execute("""
@@ -172,8 +236,12 @@ for q in migrations:
     except Exception:
         pass
 conn.commit()
-cursor.execute("SELECT COUNT(*) FROM known_chats")
-logging.info("Loaded %s previously connected chats from persistent database %s", cursor.fetchone()[0], DB_PATH)
+cursor.execute("SELECT chat_id FROM known_chats")
+ACTIVE_CHAT_IDS = {int(row[0]) for row in cursor.fetchall()}
+logging.info(
+    "Restored %s previously connected chats after restart from database %s: %s",
+    len(ACTIVE_CHAT_IDS), DB_PATH, sorted(ACTIVE_CHAT_IDS)
+)
 last_msg_time = {}
 admin_actions_log = {}
 mute_delete_warning_at = {}  # peer_id -> unix timestamp; suppress repeated permission warnings
@@ -210,7 +278,9 @@ HELP_DICT.update({
     "форумстатус": "📶 +форумстатус\nПоказывает, доступен ли сейчас форум, сколько неудачных попыток подряд и когда следующая попытка (бэкофф).",
     "сеть": "🌐 +сеть\nОбщая сводка по всей сети: число бесед, игроков в базе, глобал-банов, состава и состояние мониторинга форума (4+ ур.).",
     "мут": "🔇 +мут [@игрок] [срок] [причина]\nПримеры: +мут @durov 30м Флуд | +мут @durov 30 минут Флуд | +мут @durov 2ч Спам. Число без суффикса — минуты.",
-    "чрассылка": "📣 +чрассылка 1 2 3 [текст] — отправляет объявление только в выбранные беседы из списка +чаты. Можно также: +чрассылка 1,2,3 Текст.",
+    "чрассылка": "📣 +чрассылка 1 2 3 [текст] — объявление только в выбранные беседы. Пример: +чрассылка 1 3 Важная информация.",
+    "чстарт": "🚀 +чстарт P1 — удалённо активирует новую беседу, ожидающую запуска. Ответ будет только в управляющем чате.",
+    "чаты": "🌐 +чаты — список подключённых бесед, проверка присутствия бота и выданной ему модерации.",
     "пред": "⚠️ +пред [@игрок] [причина]\nВыдаёт устное предупреждение (2 преда = 1 выговор).",
     "выг": "📛 +выг [@игрок] [причина]\nВыдаёт строгий выговор (3 выговора = автокик).",
     "бан": "⛔ +бан [@игрок] [срок] [причина]\nНа время: +бан @durov 7д Слив | Навсегда: +бан @durov Реклама",
@@ -307,15 +377,23 @@ def format_left(until_ts: int, now_ts: int):
         return f"{(rem + 59) // 60} мин."
     return f"{rem} сек."
 def is_chat_active(cid: int) -> bool:
+    # IDs loaded from known_chats are restored automatically at process start.
+    if cid in ACTIVE_CHAT_IDS:
+        return True
     cursor.execute("SELECT 1 FROM known_chats WHERE chat_id = ?", (cid,))
-    return cursor.fetchone() is not None
+    exists = cursor.fetchone() is not None
+    if exists:
+        ACTIVE_CHAT_IDS.add(cid)
+    return exists
 
 def register_chat(cid: int, title: str = "Беседа проекта"):
     cursor.execute("""
         INSERT INTO known_chats (chat_id, title) VALUES (?, ?)
         ON CONFLICT(chat_id) DO UPDATE SET title = ?
     """, (cid, title, title))
+    cursor.execute("DELETE FROM pending_chats WHERE chat_id = ?", (cid,))
     conn.commit()
+    ACTIVE_CHAT_IDS.add(cid)
 
 async def fetch_chat_title(cid: int) -> str:
     try:
@@ -327,19 +405,97 @@ async def fetch_chat_title(cid: int) -> str:
         pass
     return "Беседа проекта"
 
-async def get_chat_moderation_permission(cid: int):
-    """Возвращает can_moderate из VK ACL: True/False или None, если проверить не удалось."""
+def _field(obj, name, default=None):
+    """Читает поле как из VKBottle-модели, так и из dict-подобного ответа."""
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+async def inspect_vk_chat_access(cid: int):
+    """Проверяет, видит ли сообщество беседу VK и выдано ли ему can_moderate.
+
+    Возвращает (connected, title, can_moderate, error):
+    connected=True/False/None; can_moderate=True/False/None.
+    """
     try:
         res = await bot.api.messages.get_conversations_by_id(peer_ids=[cid])
-        for item in getattr(res, "items", []) or []:
-            settings = getattr(item, "chat_settings", None)
-            acl = getattr(settings, "acl", None) if settings else None
-            value = getattr(acl, "can_moderate", None) if acl else None
-            if value is not None:
-                return bool(value)
+        items = list(_field(res, "items", []) or [])
+        for item in items:
+            peer = _field(item, "peer")
+            peer_id = _field(peer, "id")
+            # Для одиночного запрошенного peer допускаем отсутствие peer.id
+            # в старой версии модели, но не подменяем явно другой ID.
+            if peer_id is None and len(items) == 1:
+                peer_id = cid
+            if peer_id != cid:
+                continue
+            settings = _field(item, "chat_settings")
+            acl = _field(settings, "acl") if settings else None
+            can_moderate = _field(acl, "can_moderate") if acl else None
+            title = _field(settings, "title", "") if settings else ""
+            return True, (title or "Беседа без названия"), (bool(can_moderate) if can_moderate is not None else None), ""
+        return False, "", None, "VK не вернул эту беседу. Возможно, сообщество удалено из неё."
     except Exception as exc:
-        logging.warning("Could not check VK can_moderate for peer %s: %s", cid, exc)
-    return None
+        logging.warning("Could not inspect VK chat %s: %s", cid, exc)
+        return None, "", None, f"{type(exc).__name__}: {str(exc)[:180]}"
+
+
+async def get_chat_moderation_permission(cid: int):
+    """Возвращает can_moderate из VK ACL: True/False или None, если проверить не удалось."""
+    connected, _title, can_moderate, _error = await inspect_vk_chat_access(cid)
+    return can_moderate if connected is True else None
+
+
+async def discover_pending_chats_from_vk():
+    """Находит через messages.getConversations беседы, где сообщество уже состоит,
+    но которые ещё не активированы в сети. Нужна страховка, если событие приглашения
+    пришло во время перезапуска или не было обработано.
+    """
+    discovered = []
+    offset = 0
+    try:
+        for _page in range(5):  # максимум 1000 диалогов за один вызов +чаты
+            response = await bot.api.messages.get_conversations(
+                count=200, offset=offset, filter="all", extended=0
+            )
+            items = list(_field(response, "items", []) or [])
+            if not items:
+                break
+            for item in items:
+                conversation = _field(item, "conversation", item)
+                peer = _field(conversation, "peer")
+                peer_id = _field(peer, "id")
+                peer_type = str(_field(peer, "type", "")).lower()
+                if not isinstance(peer_id, int):
+                    continue
+                # В VK peer_id бесед начинается с 2000000000; type=chat — доп. проверка.
+                is_chat_peer = peer_type == "chat" or peer_id >= 2_000_000_000
+                if not is_chat_peer or is_chat_active(peer_id):
+                    continue
+                cursor.execute("SELECT 1 FROM pending_chats WHERE chat_id = ?", (peer_id,))
+                if cursor.fetchone():
+                    continue
+                settings = _field(conversation, "chat_settings")
+                title = _field(settings, "title", "") if settings else ""
+                title = title or f"Беседа {peer_id}"
+                cursor.execute(
+                    "INSERT OR IGNORE INTO pending_chats (chat_id, title, added_at) VALUES (?, ?, ?)",
+                    (peer_id, title, int(time.time()))
+                )
+                discovered.append((peer_id, title))
+            offset += len(items)
+            total_count = _field(response, "count", None)
+            if len(items) < 200 or (isinstance(total_count, int) and offset >= total_count):
+                break
+        if discovered:
+            conn.commit()
+            logging.info("Discovered %s pending chats from VK dialogs: %s", len(discovered), discovered)
+    except Exception as exc:
+        # Список сохранённых чатов всё равно можно показать; событие приглашения
+        # продолжает служить запасным способом обнаружить новую беседу.
+        logging.warning("Could not discover pending chats from VK dialogs: %s", exc)
+    return discovered
 async def is_vk_chat_owner(cid: int, uid: int) -> bool:
     try:
         mem = await bot.api.messages.get_conversation_members(peer_id=cid)
@@ -884,26 +1040,25 @@ async def process_message(m: Message):
 
     if not is_chat_active(cid):
         if m.action and m.action.type.value == "chat_invite_user" and m.action.member_id and m.action.member_id < 0:
-            ok = await auto_assign_owner(cid)
-            if ok:
-                chat_title = await fetch_chat_title(cid)
-                register_chat(cid, chat_title)
-                await m.answer(ui_box(
-                    "✅ БОТ АКТИВИРОВАН",
-                    [
-                        "Второй владелец найден в беседе.",
-                        f"Чат «{chat_title}» привязан к сети."
-                    ]
-                ))
-            else:
-                await m.answer(ui_box(
-                    "🔒 ПРИВАТНЫЙ БОТ",
-                    [
-                        "1. Выдайте боту права администратора.",
-                        "2. Создатель беседы должен написать «+старт» или «+одобрить».",
-                        "3. Либо подайте заявку командой «+заявка»."
-                    ]
-                ))
+            # Сохраняем приглашённую беседу как ожидающую активации.
+            # Никаких сообщений в эту беседу не отправляем: оператор сможет
+            # выполнить +чстарт P1 из отдельного управляющего чата.
+            # Событие может относиться к другой группе, поэтому перед записью
+            # проверяем, что VK действительно видит здесь наше сообщество.
+            connected_now, live_title, _mod_now, check_error = await inspect_vk_chat_access(cid)
+            if connected_now is False:
+                return
+            pending_title = live_title or await fetch_chat_title(cid)
+            cursor.execute(
+                "INSERT INTO pending_chats (chat_id, title, added_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, added_at=excluded.added_at",
+                (cid, pending_title, int(time.time()))
+            )
+            conn.commit()
+            logging.info(
+                "New chat stored as pending activation: peer=%s title=%s connection_check=%s error=%s",
+                cid, pending_title, connected_now, check_error
+            )
         return
     sil, w_text, w_enabled, rules_text, links_text, acaps, aflood, alink, aclean_sys = get_chat_settings(cid)
 
@@ -1140,7 +1295,8 @@ async def process_message(m: Message):
                 [
                     "🎯 По № чатов: +чмодер, +чадмин, +чга, +чзга, +чспец, +чснять [@игрок] [№...]",
                     "🎖️ Назначение: +спец / +гспец [@игрок]",
-                    "🌐 Сеть бесед: +старт, +одобрить, +чаты, -чат [№], +заявки",
+                    "🌐 Сеть бесед: +старт, +одобрить, +чаты, +чстарт P1, -чат [№/P№], +заявки",
+                    "📋 +чаты показывает: бот подключён и выдана ли ему модерация VK.",
                     "⚖️ Форум: +форумчат / -форумчат / +тестфорум / +форумстатус",
                     "🌐 Сеть: +сеть / +гсостав / +списокчатов",
                     "📜 Логи и ЧС: +логчат, -логчат, +чсбота, -чсбота",
@@ -1402,19 +1558,77 @@ async def process_message(m: Message):
         return await m.answer(ui_box("⚖️ ПРОВЕРКА ИГРОКА", status_lines))
 
     elif cmd in ["+чаты", "+списокчатов", "-чат", "+заявки"]:
-        if acc < 4:
-            return await m.answer("❌ Управление объединением доступно с 4+ ур.")
+        if get_network_access(m.from_id) < 4:
+            return await m.answer("❌ Управление объединением доступно с сетевого ранга 4+.")
         if cmd in ["+чаты", "+списокчатов"]:
+            await discover_pending_chats_from_vk()
             cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
             rows = cursor.fetchall()
-            if not rows:
-                return await m.answer("📭 Список объединённых бесед пуст.")
-            lines = [f"{idx_c}. {c_title}{' (текущая)' if c_id == cid else ''}" for idx_c, (c_id, c_title) in enumerate(rows, 1)]
-            return await m.answer(ui_box("🌐 ОБЪЕДИНЁННЫЕ БЕСЕДЫ", lines, "Открепить: -чат [номер из списка]"))
+            cursor.execute("SELECT chat_id, title FROM pending_chats ORDER BY added_at ASC, chat_id ASC")
+            pending_rows_preview = cursor.fetchall()
+            if not rows and not pending_rows_preview:
+                return await m.answer("📭 Подключённых и ожидающих бесед пока нет.")
+            lines = ["✅ АКТИВНЫЕ БЕСЕДЫ (номера для +чранг, +чрассылка и других команд):"] if rows else ["✅ Активных бесед пока нет."]
+            for idx_c, (c_id, saved_title) in enumerate(rows, 1):
+                connected, live_title, can_moderate, check_error = await inspect_vk_chat_access(c_id)
+                shown_title = live_title if connected is True and live_title else saved_title
+                current_mark = " (текущая)" if c_id == cid else ""
+                if connected is True:
+                    connection_status = "бот подключён ✅"
+                    moderation_status = (
+                        "модерация выдана ✅" if can_moderate is True else
+                        "модерация НЕ выдана ❌" if can_moderate is False else
+                        "модерация: не удалось проверить ⚠️"
+                    )
+                elif connected is False:
+                    connection_status = "бот не найден в беседе ❌"
+                    moderation_status = "проверьте, добавлено ли сообщество"
+                else:
+                    connection_status = "подключение не удалось проверить ⚠️"
+                    moderation_status = "статус модерации неизвестен"
+                lines.append(
+                    f"{idx_c}. {shown_title}{current_mark}\n"
+                    f"   ID: {c_id}\n"
+                    f"   {connection_status}\n"
+                    f"   {moderation_status}"
+                )
+            pending_rows = pending_rows_preview
+            if pending_rows:
+                lines.append("\n🕓 ОЖИДАЮТ АКТИВАЦИИ (новые беседы):")
+                for pending_index, (pending_id, pending_title) in enumerate(pending_rows, 1):
+                    connected, live_title, can_moderate, check_error = await inspect_vk_chat_access(pending_id)
+                    shown_title = live_title if connected is True and live_title else pending_title
+                    if connected is True:
+                        mod_status = "модерация выдана ✅" if can_moderate is True else "модерация НЕ выдана ❌" if can_moderate is False else "модерация не проверена ⚠️"
+                        conn_status = "бот подключён ✅"
+                    elif connected is False:
+                        conn_status = "бот не найден ❌"
+                        mod_status = "проверьте приглашение сообщества"
+                    else:
+                        conn_status = "не удалось проверить подключение ⚠️"
+                        mod_status = "права неизвестны"
+                    lines.append(f"P{pending_index}. {shown_title}\n   ID: {pending_id}\n   {conn_status}\n   {mod_status}")
+            else:
+                lines.append("\n🕓 Новых бесед, ожидающих активации, нет.")
+            return await m.answer(ui_box(
+                "🌐 БЕСЕДЫ СЕТИ И ПРАВА БОТА", lines,
+                "Активную беседу: -чат [номер]\nНовую беседу: +чстарт P1 (ответ появится только здесь)."
+            ))
         if cmd == "-чат":
-            num_str = nth(args, 1)
+            num_str = nth(args, 1).strip()
+            pending_match = re.fullmatch(r"[pP](\d+)", num_str)
+            if pending_match:
+                pending_number = int(pending_match.group(1))
+                cursor.execute("SELECT chat_id, title FROM pending_chats ORDER BY added_at ASC, chat_id ASC")
+                pending_rows = cursor.fetchall()
+                if pending_number < 1 or pending_number > len(pending_rows):
+                    return await m.answer(f"⚠️ Неверный номер ожидающей активации. Сейчас записей: {len(pending_rows)}.")
+                pending_id, pending_title = pending_rows[pending_number - 1]
+                cursor.execute("DELETE FROM pending_chats WHERE chat_id = ?", (pending_id,))
+                conn.commit()
+                return await m.answer(ui_box("🗑️ ОЖИДАЮЩАЯ БЕСЕДА УДАЛЕНА", [f"Беседа: {pending_title}", f"ID: {pending_id}"]))
             if not num_str.isdigit():
-                return await m.answer("⚠️ Укажите номер беседы из списка «+чаты».")
+                return await m.answer("⚠️ Для активной беседы укажите номер, для ожидающей активации — P-номер. Примеры: -чат 2 или -чат P1.")
             num = int(num_str)
             cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
             rows = cursor.fetchall()
@@ -1423,6 +1637,7 @@ async def process_message(m: Message):
             target_cid, target_title = nth(rows, num - 1)
             cursor.execute("DELETE FROM known_chats WHERE chat_id = ?", (target_cid,))
             conn.commit()
+            ACTIVE_CHAT_IDS.discard(target_cid)
             await send_log(f"[id{m.from_id}|Админ] открепил беседу «{target_title}» (ID: {target_cid}).")
             return await m.answer(ui_box("🔌 БЕСЕДА ОТКРЕПЛЕНА", [f"Название: {target_title}", f"Номер: {num}"]))
         if cmd == "+заявки":
@@ -1886,7 +2101,7 @@ async def process_message(m: Message):
                     f"Автоочистка: {'Вкл' if aclean_sys else 'Выкл'} | Антислив: Вкл"
                 ]
             ))
-    elif cmd in ["+приветствие", "+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка", "+бэкап"]:
+    elif cmd in ["+приветствие", "+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка", "+чстарт", "+бэкап"]:
         if cmd == "+бэкап":
             if m.from_id != OWNER_ID:
                 return await m.answer("❌ Команда доступна только владельцу бота.")
@@ -1923,8 +2138,114 @@ async def process_message(m: Message):
                 )
 
         req = 4 if cmd in ["+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка"] else 3
-        if acc < req:
+        # Межчатовые команды можно выполнять из отдельной управляющей беседы:
+        # проверяем наивысший ранг во всей сети, а не только ранг в текущем чате.
+        if cmd == "+чстарт":
+            if get_network_access(m.from_id) < 4:
+                return await m.answer("❌ Удалённая активация доступна с сетевого ранга 4+.")
+        elif acc < req:
             return await m.answer(f"❌ Нужен {req}+ ур.")
+
+        if cmd == "+чстарт":
+            number_token = nth(args, 1).strip().lstrip("№#")
+            pending_match = re.fullmatch(r"[pP](\d+)", number_token)
+            if pending_match:
+                pending_number = int(pending_match.group(1))
+                cursor.execute("SELECT chat_id, title FROM pending_chats ORDER BY added_at ASC, chat_id ASC")
+                pending_rows = cursor.fetchall()
+                if pending_number < 1 or pending_number > len(pending_rows):
+                    return await m.answer(f"⚠️ Неверный P-номер. Ожидающих активации бесед: {len(pending_rows)}.")
+                target_cid, saved_title = pending_rows[pending_number - 1]
+                number_label = f"P{pending_number}"
+            else:
+                if not number_token.isdigit():
+                    return await m.answer(ui_box(
+                        "🚀 УДАЛЁННАЯ АКТИВАЦИЯ БЕСЕДЫ",
+                        ["Укажите номер активной беседы или P-номер новой беседы из +чаты."],
+                        "Пример: +чстарт P1"
+                    ))
+                number = int(number_token)
+                cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
+                all_chats = cursor.fetchall()
+                if number < 1 or number > len(all_chats):
+                    return await m.answer(f"⚠️ Неверный номер. В активном списке +чаты сейчас {len(all_chats)} бесед.")
+                target_cid, saved_title = all_chats[number - 1]
+                number_label = str(number)
+            if target_cid == cid:
+                return await m.answer("⚠️ +чстарт предназначен для запуска другой беседы. Для текущей беседы используйте +старт.")
+
+            # Ключевой момент: проверяем, что VK действительно видит сообщество
+            # в целевой беседе. Никаких сообщений в target_cid не отправляем.
+            connected, live_title, can_moderate, check_error = await inspect_vk_chat_access(target_cid)
+            if connected is False:
+                return await m.answer(ui_box(
+                    "❌ БОТ НЕ НАЙДЕН В ЦЕЛЕВОЙ БЕСЕДЕ",
+                    [f"Беседа {number_label}: {saved_title}", "Сообщество не получило доступ к этой беседе."],
+                    "Добавьте сообщество в целевую беседу и выдайте нужные права, затем повторите +чстарт."
+                ))
+            if connected is None:
+                return await m.answer(ui_box(
+                    "⚠️ НЕ УДАЛОСЬ ПРОВЕРИТЬ ЦЕЛЕВУЮ БЕСЕДУ",
+                    [f"Беседа {number_label}: {saved_title}", f"Причина: {check_error or 'ошибка VK API'}"],
+                    "Активация не выполнялась. Повторите команду после восстановления связи с VK."
+                ))
+
+            target_title = live_title or saved_title
+            if is_chat_active(target_cid):
+                # Уже подключённая беседа не требует повторной активации.
+                register_chat(target_cid, target_title)  # также удаляет устаревшую запись pending_chats
+                get_chat_settings(target_cid)
+                set_second_owner(target_cid, OWNER_ID)
+                return await m.answer(ui_box(
+                    "✅ БЕСЕДА УЖЕ АКТИВНА",
+                    [f"Беседа {number_label}: {target_title}", "Повторная регистрация не требуется."],
+                    "Это сообщение отправлено только в управляющую беседу."
+                ))
+
+            # Сохраняем активацию локально. В target_cid не вызываются m.answer,
+            # messages.send или send_log — целевая беседа остаётся без уведомлений.
+            register_chat(target_cid, target_title)
+            get_chat_settings(target_cid)
+            set_second_owner(target_cid, OWNER_ID)
+            cursor.execute("DELETE FROM chat_requests WHERE chat_id = ?", (target_cid,))
+            owner_note = ""
+            try:
+                members = await bot.api.messages.get_conversation_members(peer_id=target_cid)
+                for member in getattr(members, "items", []) or []:
+                    member_id = getattr(member, "member_id", 0)
+                    if member_id > 0 and getattr(member, "is_owner", False):
+                        cursor.execute(
+                            "INSERT INTO users (chat_id, user_id, role_name, access) VALUES (?, ?, 'Владелец беседы', 5) "
+                            "ON CONFLICT(chat_id, user_id) DO UPDATE SET role_name='Владелец беседы', access=5",
+                            (target_cid, member_id)
+                        )
+                        owner_note = f"Владелец беседы добавлен в локальные права: [id{member_id}|создатель]."
+                        break
+            except Exception as exc:
+                logging.warning("Remote start: could not read owner of target peer %s: %s", target_cid, exc)
+            conn.commit()
+            logging.info(
+                "Remote chat activation: operator=%s, control_peer=%s, target_peer=%s, title=%s, can_moderate=%s",
+                m.from_id, cid, target_cid, target_title, can_moderate
+            )
+            status_line = (
+                "Модерация VK выдана ✅" if can_moderate is True else
+                "Модерация VK НЕ выдана ❌. Муты/кики/удаление сообщений могут не работать." if can_moderate is False else
+                "Права модерации VK проверить не удалось ⚠️"
+            )
+            answer_lines = [
+                f"Целевая беседа: {number_label} — {target_title}",
+                "Бот найден в беседе VK ✅",
+                "Беседа зарегистрирована и активирована ✅",
+                status_line,
+                "Уведомления в целевую беседу не отправлялись."
+            ]
+            if owner_note:
+                answer_lines.append(owner_note)
+            return await m.answer(ui_box(
+                "✅ УДАЛЁННАЯ АКТИВАЦИЯ ВЫПОЛНЕНА", answer_lines,
+                "Ответ отправлен только в чат, из которого вызвана команда."
+            ))
 
         if cmd in ["+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие"]:
             try:
