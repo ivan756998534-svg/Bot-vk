@@ -9,6 +9,8 @@ import http.cookiejar
 import xml.etree.ElementTree as ET
 import html
 import logging
+import shutil
+import zipfile
 from datetime import datetime, timedelta, timezone
 from vkbottle.bot import Bot, Message
 from vkbottle import DocMessagesUploader
@@ -29,12 +31,65 @@ if not TOKEN:
     raise RuntimeError("Не задан токен VK.")
 OWNER_ID = int(os.environ.get("VK_OWNER_ID", "807140123"))
 
-logging.Formatter.converter = moscow_logging_time
-logging.basicConfig(filename="bot_errors.log", level=logging.ERROR, format="%(asctime)s %(levelname)s %(message)s")
+logging.Formatter.converter = staticmethod(moscow_logging_time)
+logging.basicConfig(filename="bot_errors.log", level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
 bot = Bot(token=TOKEN)
 doc_uploader = DocMessagesUploader(bot.api)
-conn = sqlite3.connect("rp_manager_network.db")
+# Храним базу в постоянном месте рядом со скриптом, а не в случайной
+# текущей рабочей папке хостинга. При необходимости можно задать BOT_DB_PATH.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_db_setting = os.environ.get("BOT_DB_PATH", "").strip()
+if _db_setting:
+    DB_PATH = _db_setting if os.path.isabs(_db_setting) else os.path.join(BASE_DIR, _db_setting)
+else:
+    DB_PATH = os.path.join(BASE_DIR, "rp_manager_network.db")
+
+# Если старая версия создала базу относительно текущей папки запуска,
+# переносим её SQLite-backup API (без копирования незавершённых транзакций).
+_legacy_db_path = os.path.abspath("rp_manager_network.db")
+if os.path.realpath(_legacy_db_path) != os.path.realpath(DB_PATH) and os.path.isfile(_legacy_db_path):
+    try:
+        target_score = 0
+        if os.path.isfile(DB_PATH) and os.path.getsize(DB_PATH) > 0:
+            _target_probe = sqlite3.connect(DB_PATH, timeout=10)
+            try:
+                for _table in ("known_chats", "users", "global_staff", "bot_config"):
+                    try:
+                        target_score += _target_probe.execute(f"SELECT COUNT(*) FROM {_table}").fetchone()[0]
+                    except sqlite3.Error:
+                        pass
+            finally:
+                _target_probe.close()
+        legacy_score = 0
+        _legacy_probe = sqlite3.connect(_legacy_db_path, timeout=10)
+        try:
+            for _table in ("known_chats", "users", "global_staff", "bot_config"):
+                try:
+                    legacy_score += _legacy_probe.execute(f"SELECT COUNT(*) FROM {_table}").fetchone()[0]
+                except sqlite3.Error:
+                    pass
+            if legacy_score > target_score:
+                os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+                _target_db = sqlite3.connect(DB_PATH, timeout=10)
+                try:
+                    _legacy_probe.backup(_target_db)
+                    _target_db.commit()
+                finally:
+                    _target_db.close()
+                logging.warning("Database migrated from legacy path %s to %s", _legacy_db_path, DB_PATH)
+        finally:
+            _legacy_probe.close()
+    except Exception:
+        logging.exception("Could not migrate legacy database; the original file was left untouched")
+        if not os.path.exists(DB_PATH):
+            DB_PATH = _legacy_db_path
+
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+BACKUP_DIR = os.path.join(os.path.dirname(DB_PATH), "backups")
+conn = sqlite3.connect(DB_PATH, timeout=30)
+conn.execute("PRAGMA busy_timeout = 30000")
 cursor = conn.cursor()
+logging.info("Database opened: %s", DB_PATH)
 START_TIME = time.time()
 def first(items):
     return next(iter(items), "")
@@ -72,6 +127,7 @@ cursor.execute("""
         chat_id INTEGER, user_id INTEGER, nickname TEXT DEFAULT 'Не установлен',
         role_name TEXT DEFAULT 'Участник', access INTEGER DEFAULT 0,
         warns INTEGER DEFAULT 0, preds INTEGER DEFAULT 0, mute_until INTEGER DEFAULT 0,
+        mute_by INTEGER DEFAULT 0, mute_reason TEXT DEFAULT '',
         msgs INTEGER DEFAULT 0, rep INTEGER DEFAULT 0,
         term_until INTEGER DEFAULT 0,
         PRIMARY KEY (chat_id, user_id)
@@ -98,6 +154,8 @@ migrations = [
     "ALTER TABLE users ADD COLUMN msgs INTEGER DEFAULT 0",
     "ALTER TABLE users ADD COLUMN rep INTEGER DEFAULT 0",
     "ALTER TABLE users ADD COLUMN term_until INTEGER DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN mute_by INTEGER DEFAULT 0",
+    "ALTER TABLE users ADD COLUMN mute_reason TEXT DEFAULT ''",
     "ALTER TABLE local_bans ADD COLUMN ban_until INTEGER DEFAULT 0",
     "ALTER TABLE global_bans ADD COLUMN ban_until INTEGER DEFAULT 0",
     "ALTER TABLE chat_settings ADD COLUMN welcome_enabled INTEGER DEFAULT 1",
@@ -114,8 +172,11 @@ for q in migrations:
     except Exception:
         pass
 conn.commit()
+cursor.execute("SELECT COUNT(*) FROM known_chats")
+logging.info("Loaded %s previously connected chats from persistent database %s", cursor.fetchone()[0], DB_PATH)
 last_msg_time = {}
 admin_actions_log = {}
+mute_delete_warning_at = {}  # peer_id -> unix timestamp; suppress repeated permission warnings
 
 LINK_PATTERN = re.compile(
     r"(https?://|www\.|t\.me/|telegram\.me/|vk\.com/|vk\.me/|vk\.cc/|clck\.ru/|youtu\.be/|youtube\.com/|discord\.gg/|discord\.com/|"
@@ -148,7 +209,8 @@ HELP_DICT.update({
     "тестфорум": "🔍 +тестфорум\nПроверяет подключение бота к RSS-лентам форума.",
     "форумстатус": "📶 +форумстатус\nПоказывает, доступен ли сейчас форум, сколько неудачных попыток подряд и когда следующая попытка (бэкофф).",
     "сеть": "🌐 +сеть\nОбщая сводка по всей сети: число бесед, игроков в базе, глобал-банов, состава и состояние мониторинга форума (4+ ур.).",
-    "мут": "🔇 +мут [@игрок] [срок] [причина]\nПримеры: +мут @durov 30м Флуд | +мут @durov 2ч Спам",
+    "мут": "🔇 +мут [@игрок] [срок] [причина]\nПримеры: +мут @durov 30м Флуд | +мут @durov 30 минут Флуд | +мут @durov 2ч Спам. Число без суффикса — минуты.",
+    "чрассылка": "📣 +чрассылка 1 2 3 [текст] — отправляет объявление только в выбранные беседы из списка +чаты. Можно также: +чрассылка 1,2,3 Текст.",
     "пред": "⚠️ +пред [@игрок] [причина]\nВыдаёт устное предупреждение (2 преда = 1 выговор).",
     "выг": "📛 +выг [@игрок] [причина]\nВыдаёт строгий выговор (3 выговора = автокик).",
     "бан": "⛔ +бан [@игрок] [срок] [причина]\nНа время: +бан @durov 7д Слив | Навсегда: +бан @durov Реклама",
@@ -190,21 +252,48 @@ def global_ui_box(title: str, lines: list, footer: str = "") -> str:
     return ui_box(f"🌐 ГЛОБАЛЬНАЯ КОМАНДА · {title}", ["Область действия: вся сеть подключённых бесед", *lines], footer)
 
 
+def selected_chats_ui_box(title: str, lines: list, footer: str = "") -> str:
+    """Отмечает команду, выполненную сразу в выбранных беседах сети."""
+    return ui_box(f"🌐 МЕЖЧАТОВАЯ КОМАНДА · {title}", ["Область действия: выбранные беседы из списка +чаты", *lines], footer)
+
+
 def parse_duration(token: str):
-    m = re.match(r"^(\d+)([мчдmhd]?)$", token.lower())
-    if not m:
+    """Разбирает срок мута/бана. Число без суффикса трактуется как минуты."""
+    value = (token or "").strip().lower().replace("ё", "е")
+    match = re.fullmatch(r"(\d+)\s*([a-zа-я]*)", value)
+    if not match:
         return None
-    val = int(m.group(1))
-    unit = m.group(2)
-    if val <= 0:
+    amount = int(match.group(1))
+    unit = match.group(2)
+    if amount <= 0:
         return None
-    if unit in ["", "м", "m"]:
-        return val * 60, f"{val} мин."
-    if unit in ["ч", "h"]:
-        return val * 3600, f"{val} ч."
-    if unit in ["д", "d"]:
-        return val * 86400, f"{val} дн."
-    return None
+
+    units = {
+        "": (60, "мин."), "м": (60, "мин."), "мин": (60, "мин."),
+        "минута": (60, "мин."), "минуты": (60, "мин."), "минут": (60, "мин."),
+        "m": (60, "мин."), "min": (60, "мин."), "mins": (60, "мин."),
+        "с": (1, "сек."), "сек": (1, "сек."), "секунда": (1, "сек."),
+        "секунды": (1, "сек."), "секунд": (1, "сек."), "s": (1, "сек."), "sec": (1, "сек."),
+        "ч": (3600, "ч."), "час": (3600, "ч."), "часа": (3600, "ч."),
+        "часов": (3600, "ч."), "h": (3600, "ч."), "hr": (3600, "ч."),
+        "д": (86400, "дн."), "дн": (86400, "дн."), "день": (86400, "дн."),
+        "дня": (86400, "дн."), "дней": (86400, "дн."), "d": (86400, "дн."),
+        "н": (604800, "нед."), "нед": (604800, "нед."), "неделя": (604800, "нед."),
+        "недели": (604800, "нед."), "недель": (604800, "нед."), "w": (604800, "нед."),
+    }
+    if unit not in units:
+        return None
+    multiplier, label = units[unit]
+    seconds = amount * multiplier
+    if seconds > 365 * 86400:
+        return None
+    return seconds, f"{amount} {label}"
+
+
+def format_until_msk(unix_ts: int) -> str:
+    if not unix_ts:
+        return "Без срока"
+    return datetime.fromtimestamp(unix_ts, MSK).strftime("%d.%m.%Y в %H:%M МСК")
 
 def format_left(until_ts: int, now_ts: int):
     if until_ts == 0:
@@ -214,7 +303,9 @@ def format_left(until_ts: int, now_ts: int):
         return f"{rem // 86400} дн. {(rem % 86400) // 3600} ч."
     if rem >= 3600:
         return f"{rem // 3600} ч. {(rem % 3600) // 60} мин."
-    return f"{rem // 60 + 1} мин."
+    if rem >= 60:
+        return f"{(rem + 59) // 60} мин."
+    return f"{rem} сек."
 def is_chat_active(cid: int) -> bool:
     cursor.execute("SELECT 1 FROM known_chats WHERE chat_id = ?", (cid,))
     return cursor.fetchone() is not None
@@ -235,6 +326,20 @@ async def fetch_chat_title(cid: int) -> str:
     except Exception:
         pass
     return "Беседа проекта"
+
+async def get_chat_moderation_permission(cid: int):
+    """Возвращает can_moderate из VK ACL: True/False или None, если проверить не удалось."""
+    try:
+        res = await bot.api.messages.get_conversations_by_id(peer_ids=[cid])
+        for item in getattr(res, "items", []) or []:
+            settings = getattr(item, "chat_settings", None)
+            acl = getattr(settings, "acl", None) if settings else None
+            value = getattr(acl, "can_moderate", None) if acl else None
+            if value is not None:
+                return bool(value)
+    except Exception as exc:
+        logging.warning("Could not check VK can_moderate for peer %s: %s", cid, exc)
+    return None
 async def is_vk_chat_owner(cid: int, uid: int) -> bool:
     try:
         mem = await bot.api.messages.get_conversation_members(peer_id=cid)
@@ -456,6 +561,71 @@ def get_network_access(user_id: int):
 
 def get_tail(m: Message, args: list, start: int = 2):
     return " ".join(args[1:]) if getattr(m, "reply_message", None) else " ".join(args[start:])
+
+
+def parse_chat_broadcast_args(args: list):
+    """Разбирает +чрассылка 1 2 3 Текст или +чрассылка 1,2,3 Текст."""
+    numbers = []
+    index = 1
+    while index < len(args):
+        token = args[index].strip()
+        if not re.fullmatch(r"(?:№|#)?\d+(?:[,;](?:№|#)?\d+)*[,;]?", token):
+            break
+        numbers.extend(int(x) for x in re.findall(r"\d+", token))
+        index += 1
+    message_text = " ".join(args[index:]).strip()
+    message_text = re.sub(r"^[|:—–\-\s]+", "", message_text)
+    # Убираем повторные номера, сохраняя исходный порядок.
+    numbers = list(dict.fromkeys(numbers))
+    return numbers, message_text
+
+
+async def send_announcement(peer_id: int, title: str, message_text: str):
+    """Отправляет вертикально оформленное объявление в одну беседу."""
+    return await bot.api.messages.send(
+        peer_id=peer_id,
+        message=ui_box(title, [message_text]),
+        random_id=0
+    )
+
+
+def create_database_backup_archive() -> str:
+    """Создаёт согласованный ZIP-бэкап активной SQLite-базы + инструкцию."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = moscow_now().strftime("%Y-%m-%d_%H-%M-%S")
+    base_name = f"backup_{stamp}_{os.getpid()}"
+    snapshot_path = os.path.join(BACKUP_DIR, base_name + ".db")
+    archive_path = os.path.join(BACKUP_DIR, base_name + ".zip")
+
+    conn.commit()
+    snapshot_conn = sqlite3.connect(snapshot_path, timeout=30)
+    try:
+        conn.backup(snapshot_conn)
+        integrity = snapshot_conn.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise RuntimeError(f"SQLite integrity_check: {integrity}")
+        snapshot_conn.commit()
+    finally:
+        snapshot_conn.close()
+
+    instructions = (
+        "РЕЗЕРВНАЯ КОПИЯ БОТА СГБ\n\n"
+        "В архиве находится файл rp_manager_network.db — база данных бота.\n"
+        "Для восстановления: остановите бота, извлеките этот файл и поместите его "
+        "в ту же папку, где лежит main.py (или в путь BOT_DB_PATH), заменив старую базу.\n"
+        "Не редактируйте базу, пока бот запущен. Перед заменой сохраните копию старого файла.\n"
+        "Файл можно открыть SQLite-просмотрщиком; обычная читалка документов его не открывает.\n"
+    )
+    try:
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            archive.write(snapshot_path, arcname="rp_manager_network.db")
+            archive.writestr("КАК_ВОССТАНОВИТЬ.txt", instructions)
+    finally:
+        try:
+            os.remove(snapshot_path)
+        except OSError:
+            pass
+    return archive_path
 from curl_cffi import requests as cffi_requests
 
 def fetch_forum_topics_sync(rss_url: str):
@@ -513,10 +683,10 @@ async def background_tasks_loop():
             cursor.execute("SELECT chat_id, user_id FROM users WHERE mute_until > 0 AND mute_until <= ?", (now_ts,))
             exp_mutes = cursor.fetchall()
             if exp_mutes:
-                cursor.execute("UPDATE users SET mute_until = 0 WHERE mute_until > 0 AND mute_until <= ?", (now_ts,))
+                cursor.execute("UPDATE users SET mute_until = 0, mute_by = 0, mute_reason = '' WHERE mute_until > 0 AND mute_until <= ?", (now_ts,))
                 conn.commit()
-                for cid, uid in exp_mutes:
-                    await send_log(f"🔊 Авторазмут: срок мута [id{uid}|игрока] в беседе {cid} истёк.")
+                for expired_chat_id, expired_uid in exp_mutes:
+                    await send_log(f"🔊 Авторазмут: срок мута [id{expired_uid}|игрока] в беседе {expired_chat_id} истёк.")
 
             cursor.execute("SELECT chat_id, user_id, nickname FROM users WHERE term_until > 0 AND term_until <= ?", (now_ts,))
             exp_terms = cursor.fetchall()
@@ -600,6 +770,19 @@ async def background_tasks_loop():
                     forum_last_error = ""
         except Exception:
             pass
+def is_user_muted_in_chat(chat_id: int, user_id: int, now_ts: int | None = None) -> bool:
+    """True only while this user's local mute is active in this exact chat."""
+    if user_id <= 0 or user_id == OWNER_ID:
+        return False
+    check_ts = int(time.time()) if now_ts is None else int(now_ts)
+    cursor.execute(
+        "SELECT mute_until FROM users WHERE chat_id = ? AND user_id = ?",
+        (chat_id, user_id)
+    )
+    row = cursor.fetchone()
+    return bool(row and int(row[0] or 0) > check_ts)
+
+
 async def process_message(m: Message):
     global forum_watcher_started
     if not forum_watcher_started:
@@ -796,11 +979,47 @@ async def process_message(m: Message):
     nick, role, acc, warns, preds, mute, msgs, rep, term = get_user(cid, m.from_id)
     now = int(time.time())
 
-    if acc < 1 and (mute > now or sil == 1):
+    # Мут проверяем независимо от ранга: младшего модератора тоже можно замутить.
+    # Тишина чата, в отличие от мута, по-прежнему ограничивает только участников 0 ранга.
+    user_is_muted = is_user_muted_in_chat(cid, m.from_id, now)
+    chat_silence_applies = sil == 1 and acc < 1
+
+    # МУТ: полностью молча игнорируем любые сообщения автора, в том числе
+    # несуществующие команды вроде /gkick или /конч. Пытаемся удалить сообщение,
+    # но никогда не отправляем автору ответ «команда не найдена».
+    if user_is_muted:
         try:
-            await bot.api.messages.delete(peer_id=cid, cmids=[m.conversation_message_id], delete_for_all=True)
-        except Exception:
-            pass
+            cmid = getattr(m, "conversation_message_id", None)
+            if cmid:
+                await bot.api.messages.delete(peer_id=cid, cmids=[cmid], delete_for_all=True)
+        except Exception as exc:
+            logging.error("Could not delete message from muted user %s in peer %s: %s", m.from_id, cid, exc)
+            last_warning = mute_delete_warning_at.get(cid, 0)
+            if time.time() - last_warning >= 3600:
+                mute_delete_warning_at[cid] = time.time()
+                cursor.execute("SELECT mute_by FROM users WHERE chat_id = ? AND user_id = ?", (cid, m.from_id))
+                mute_row = cursor.fetchone()
+                notify_uid = (mute_row[0] if mute_row and mute_row[0] else OWNER_ID)
+                try:
+                    await bot.api.messages.send(
+                        peer_id=notify_uid,
+                        message=(f"⚠️ Не удалось применить мут к [id{m.from_id}|игроку] в беседе {cid}. "
+                                 f"VK не разрешил удалить его сообщение. Проверьте у сообщества право модерации "
+                                 f"и удаления сообщений других участников. Ошибка: {str(exc)[:250]}"),
+                        random_id=0
+                    )
+                except Exception:
+                    logging.exception("Could not notify moderator about mute enforcement failure")
+        return
+
+    # Режим тишины — отдельная настройка; не смешиваем её с мутом.
+    if chat_silence_applies:
+        try:
+            cmid = getattr(m, "conversation_message_id", None)
+            if cmid:
+                await bot.api.messages.delete(peer_id=cid, cmids=[cmid], delete_for_all=True)
+        except Exception as exc:
+            logging.error("Could not delete message from silenced user %s in peer %s: %s", m.from_id, cid, exc)
         return
 
     if not m.text:
@@ -873,7 +1092,7 @@ async def process_message(m: Message):
                     "🏷️ +ник / +снятьник [@игрок] [Ник] — управление ником",
                     "🔍 +найтиник [часть] — поиск по никам чата",
                     "⚖️ +чекбан [@игрок] — проверка банов и мутов",
-                    "🔇 +мут / -мут [@игрок] [срок] [причина]",
+                    "🔇 +мут / -мут [@игрок] [срок] [причина] (30 = 30 минут)",
                     "⚠️ +пред / -пред [@игрок] — устный пред (2=выг)",
                     "📋 +мутлист / +преды / +выги — списки нарушителей",
                     "🗂️ +заметка / +заметки [@игрок] — досье игрока"
@@ -925,7 +1144,7 @@ async def process_message(m: Message):
                     "⚖️ Форум: +форумчат / -форумчат / +тестфорум / +форумстатус",
                     "🌐 Сеть: +сеть / +гсостав / +списокчатов",
                     "📜 Логи и ЧС: +логчат, -логчат, +чсбота, -чсбота",
-                    "📣 Оповещение: +рассылка [текст] — во все чаты сети",
+                    "📣 +чрассылка 1 2 3 [текст] — выбранные чаты | +рассылка [текст] — все чаты сети",
                     "💾 Владелец: +бэкап — скачать базу данных в ЛС"
                 ]
             ))
@@ -1217,11 +1436,11 @@ async def process_message(m: Message):
         if cmd == "+мутлист":
             if acc < 1:
                 return await m.answer("❌ Нужен 1+ ур.")
-            cursor.execute("SELECT user_id, nickname, mute_until FROM users WHERE chat_id = ? AND mute_until > ?", (cid, now))
+            cursor.execute("SELECT user_id, nickname, mute_until, mute_reason FROM users WHERE chat_id = ? AND mute_until > ? ORDER BY mute_until ASC", (cid, now))
             rows = cursor.fetchall()
             if not rows:
                 return await m.answer("📭 Активных мутов нет.")
-            body = [f"[id{u}|{n}] — {format_left(mu, now)}" for u, n, mu in rows]
+            body = [f"[id{u}|{n}]\nОсталось: {format_left(mu, now)}\nПричина: {reason or 'Не указана'}" for u, n, mu, reason in rows]
             return await m.answer(ui_box("🔇 АКТИВНЫЕ МУТЫ", body))
         if cmd in ["+преды", "+выги"]:
             if acc < 1:
@@ -1454,22 +1673,62 @@ async def process_message(m: Message):
         if get_target_access(cid, tid) >= acc and m.from_id != OWNER_ID:
             return await m.answer("❌ Нельзя менять наказания администратора равного или более высокого ранга.")
         if cmd == "-мут":
-            cursor.execute("UPDATE users SET mute_until = 0 WHERE chat_id = ? AND user_id = ?", (cid, tid))
+            cursor.execute("SELECT mute_until FROM users WHERE chat_id = ? AND user_id = ?", (cid, tid))
+            current_mute = cursor.fetchone()
+            if not current_mute or current_mute[0] <= int(time.time()):
+                return await m.answer("ℹ️ У игрока нет активного мута в этой беседе.")
+            cursor.execute(
+                "UPDATE users SET mute_until = 0, mute_by = 0, mute_reason = '' WHERE chat_id = ? AND user_id = ?",
+                (cid, tid)
+            )
             conn.commit()
-            return await m.answer("🔊 Мут снят.")
-        idx = 1 if m.reply_message else 2
+            await send_log(f"[id{m.from_id}|Админ] снял мут с [id{tid}|игрока] в беседе {cid}.")
+            return await m.answer(ui_box("🔊 МУТ СНЯТ", [f"Игрок: [id{tid}|участник]", "Ограничение на отправку сообщений снято."]))
+
+        idx = 1 if getattr(m, "reply_message", None) else 2
         dur_token = nth(args, idx)
         if not dur_token:
-            return await m.answer("⚠️ Пример: +мут @игрок 30м Флуд (или 2ч / 1д)")
+            return await m.answer("⚠️ Пример: +мут @игрок 30м Флуд. Число без суффикса означает минуты.")
+        # Поддержка формы «30 минут», «2 часа», «1 день» отдельными словами.
+        unit_word = nth(args, idx + 1).lower()
+        if re.fullmatch(r"\d+", dur_token) and unit_word in {
+            "с", "сек", "секунда", "секунды", "секунд", "секунду",
+            "м", "мин", "минута", "минуты", "минут",
+            "ч", "час", "часа", "часов", "д", "дн", "день", "дня", "дней",
+            "н", "нед", "неделя", "недели", "недель"
+        }:
+            dur_token = dur_token + unit_word
+            idx += 1
         parsed = parse_duration(dur_token)
         if not parsed:
-            return await m.answer("⚠️ Укажите корректное время (30м, 2ч, 1д).")
-        reason = " ".join(args[idx+1:]) or "Не указана"
+            return await m.answer("⚠️ Неверный срок. Примеры: 30, 30м, 30 минут, 45с, 2ч, 1д, 1нед.")
+        reason = " ".join(args[idx + 1:]).strip() or "Не указана"
         dur_sec, dur_txt = parsed
-        cursor.execute("UPDATE users SET mute_until = ? WHERE chat_id = ? AND user_id = ?", (now + dur_sec, cid, tid))
+        moderation_permission = await get_chat_moderation_permission(cid)
+        mute_start = int(time.time())
+        mute_until = mute_start + dur_sec
+        cursor.execute(
+            "UPDATE users SET mute_until = ?, mute_by = ?, mute_reason = ? WHERE chat_id = ? AND user_id = ?",
+            (mute_until, m.from_id, reason, cid, tid)
+        )
         conn.commit()
-        await m.answer(ui_box("🔇 ВЫДАН МУТ", [f"Игрок: [id{tid}|участник]", f"Срок: {dur_txt}", f"Причина: {reason}"]))
-        await send_log(f"[id{m.from_id}|Админ] выдал мут ({dur_txt}) [id{tid}|игроку].")
+        await m.answer(ui_box(
+            "🔇 МУТ ВЫДАН",
+            [
+                f"Игрок: [id{tid}|участник]",
+                f"Срок: {dur_txt}",
+                f"Действует до: {format_until_msk(mute_until)}",
+                f"Причина: {reason}",
+                ("Право модерации сообщений: подтверждено ✅" if moderation_permission is True else
+                 "Право модерации сообщений: НЕ выдано ❌" if moderation_permission is False else
+                 "Право модерации сообщений: не удалось проверить"),
+                ("Статус: сообщения будут удаляться до окончания срока." if moderation_permission is True else
+                 "Статус: мут записан, но VK пока не разрешает боту удалять сообщения." if moderation_permission is False else
+                 "Статус: мут записан; если VK запретит удаление, бот предупредит выдавшего мут.")
+            ],
+            "В настройках беседы выдайте сообществу право удалять сообщения других участников."
+        ))
+        await send_log(f"[id{m.from_id}|Админ] выдал мут ({dur_txt}, до {format_until_msk(mute_until)}) [id{tid}|игроку] в чате {cid}. Причина: {reason}.")
     elif cmd in ["+пред", "-пред", "+выг", "-выг", "/warn", "/unwarn", "+снятьвсе"]:
         req = 1 if cmd in ["+пред", "-пред"] else (3 if cmd == "+снятьвсе" else 2)
         if acc < req:
@@ -1481,7 +1740,7 @@ async def process_message(m: Message):
         if get_target_access(cid, tid) >= acc and m.from_id != OWNER_ID:
             return await m.answer("❌ Нельзя менять наказания администратора равного или более высокого ранга.")
         if cmd == "+снятьвсе":
-            cursor.execute("UPDATE users SET warns = 0, preds = 0, mute_until = 0 WHERE chat_id = ? AND user_id = ?", (cid, tid))
+            cursor.execute("UPDATE users SET warns = 0, preds = 0, mute_until = 0, mute_by = 0, mute_reason = '' WHERE chat_id = ? AND user_id = ?", (cid, tid))
             cursor.execute("DELETE FROM local_bans WHERE chat_id = ? AND user_id = ?", (cid, tid))
             conn.commit()
             return await m.answer(ui_box("✨ НАКАЗАНИЯ СНЯТЫ", [f"Игрок: [id{tid}|участник]", "Сняты преды, выговоры, мут и локальный бан этой беседы.", "Глобальные наказания не затрагивались."]))
@@ -1627,19 +1886,43 @@ async def process_message(m: Message):
                     f"Автоочистка: {'Вкл' if aclean_sys else 'Выкл'} | Антислив: Вкл"
                 ]
             ))
-    elif cmd in ["+приветствие", "+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+бэкап"]:
+    elif cmd in ["+приветствие", "+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка", "+бэкап"]:
         if cmd == "+бэкап":
             if m.from_id != OWNER_ID:
                 return await m.answer("❌ Команда доступна только владельцу бота.")
-            conn.commit()
+            archive_path = ""
             try:
-                doc = await doc_uploader.upload(file_source="rp_manager_network.db", peer_id=cid, title=f"backup_{moscow_now().strftime('%Y-%m-%d_%H-%M')}.db")
-                await bot.api.messages.send(peer_id=OWNER_ID, message="💾 Резервная копия базы данных успешно создана!", attachment=doc, random_id=0)
-                return await m.answer("✅ Файл базы данных отправлен вам в личные сообщения.")
-            except Exception as e:
-                return await m.answer(f"⚠️ Не удалось отправить бэкап (напишите боту в ЛС сначала). Ошибка: {e}")
+                archive_path = create_database_backup_archive()
+                archive_name = os.path.basename(archive_path)
+                doc = await doc_uploader.upload(
+                    file_source=archive_path,
+                    peer_id=OWNER_ID,
+                    title=archive_name
+                )
+                await bot.api.messages.send(
+                    peer_id=OWNER_ID,
+                    message=ui_box(
+                        "💾 РЕЗЕРВНАЯ КОПИЯ СОЗДАНА",
+                        [
+                            "Формат: ZIP-архив (открывается на Android и ПК)",
+                            "Внутри: база rp_manager_network.db и инструкция по восстановлению.",
+                            f"Размер: {os.path.getsize(archive_path) // 1024 + 1} КБ",
+                            f"База: {os.path.basename(DB_PATH)}"
+                        ],
+                        "Для восстановления сначала остановите бота и только потом замените файл базы."
+                    ),
+                    attachment=doc,
+                    random_id=0
+                )
+                return await m.answer("✅ ZIP-резервная копия отправлена владельцу в личные сообщения.")
+            except Exception as exc:
+                logging.exception("Backup creation/upload failed")
+                return await m.answer(
+                    "⚠️ Не удалось отправить ZIP-бэкап. Напишите сообществу в ЛС и повторите команду. "
+                    f"Подробности записаны в bot_errors.log ({type(exc).__name__})."
+                )
 
-        req = 4 if cmd in ["+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка"] else 3
+        req = 4 if cmd in ["+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка"] else 3
         if acc < req:
             return await m.answer(f"❌ Нужен {req}+ ур.")
 
@@ -1748,6 +2031,61 @@ async def process_message(m: Message):
             conn.commit()
             return await m.answer(global_ui_box("ЧЁРНЫЙ СПИСОК БОТА ОБНОВЛЁН", [f"Игрок: [id{tid}|участник]", "Ограничение действует во всех беседах сети."]))
 
+        if cmd == "+чрассылка":
+            numbers, announcement_text = parse_chat_broadcast_args(args)
+            if not numbers:
+                return await m.answer(ui_box(
+                    "📣 РАССЫЛКА ПО ВЫБРАННЫМ БЕСЕДАМ",
+                    ["Укажите номера из списка +чаты и текст объявления."],
+                    "Пример: +чрассылка 1 2 3 Важное объявление\nМожно также: +чрассылка 1,2,3 Текст"
+                ))
+            if not announcement_text:
+                return await m.answer("⚠️ После номеров бесед добавьте текст объявления.")
+            cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
+            all_chat_rows = cursor.fetchall()
+            selected_chats = []
+            invalid_numbers = []
+            for number in numbers:
+                if number < 1 or number > len(all_chat_rows):
+                    invalid_numbers.append(number)
+                else:
+                    target_peer, target_title = all_chat_rows[number - 1]
+                    selected_chats.append((number, target_peer, target_title))
+            if not selected_chats:
+                return await m.answer(f"⚠️ Ни одного подходящего чата. В списке сейчас {len(all_chat_rows)} бесед; проверьте +чаты.")
+
+            sent = []
+            failed = []
+            for number, target_peer, target_title in selected_chats:
+                try:
+                    await send_announcement(target_peer, "📣 ОБЪЯВЛЕНИЕ ПРОЕКТА", announcement_text)
+                    sent.append((number, target_title))
+                except Exception as exc:
+                    logging.error("Selective broadcast failed for chat #%s (%s): %s", number, target_peer, exc)
+                    failed.append((number, target_title, str(exc)[:120]))
+                await asyncio.sleep(0.20)
+
+            result_lines = [
+                f"Выбрано бесед: {len(numbers)}",
+                f"Успешно отправлено: {len(sent)}",
+                f"Не доставлено: {len(failed) + len(invalid_numbers)}"
+            ]
+            if sent:
+                result_lines.append("\n✅ ДОСТАВЛЕНО:")
+                result_lines.extend([f"№{number} — {title}" for number, title in sent[:25]])
+                if len(sent) > 25:
+                    result_lines.append(f"И ещё {len(sent) - 25} бесед.")
+            if failed:
+                result_lines.append("\n⚠️ ОШИБКИ ДОСТАВКИ:")
+                result_lines.extend([f"№{number} — {title}: {error}" for number, title, error in failed[:10]])
+            if invalid_numbers:
+                result_lines.append("Не найдены номера: " + ", ".join(f"№{n}" for n in invalid_numbers))
+            await send_log(
+                f"[id{m.from_id}|Админ] выполнил межчатовую рассылку. Отправлено {len(sent)}/{len(selected_chats)}. "
+                f"Номера: {', '.join(map(str, numbers))}. Текст: {announcement_text[:500]}"
+            )
+            return await m.answer(selected_chats_ui_box("РАССЫЛКА ПО ВЫБРАННЫМ БЕСЕДАМ", result_lines))
+
         txt = " ".join(args[1:])
         if not txt:
             return await m.answer("⚠️ Введите текст.")
@@ -1760,16 +2098,24 @@ async def process_message(m: Message):
             conn.commit()
             await m.answer("✅ Ссылки проекта обновлены.")
         elif cmd == "+рассылка":
-            cursor.execute("SELECT chat_id FROM known_chats")
+            cursor.execute("SELECT chat_id, title FROM known_chats ORDER BY ROWID ASC")
             chats = cursor.fetchall()
-            s = 0
-            for (pid,) in chats:
+            sent = []
+            failed = []
+            for index, (peer_id, chat_title) in enumerate(chats, 1):
                 try:
-                    await bot.api.messages.send(peer_id=pid, message=ui_box("📣 ОБЪЯВЛЕНИЕ ПРОЕКТА", [txt]), random_id=0)
-                    s += 1
-                except Exception:
-                    pass
-            await m.answer(global_ui_box("ГЛОБАЛЬНАЯ РАССЫЛКА", [f"Успешно отправлено: {s} из {len(chats)} бесед.", f"Не доставлено: {len(chats) - s}."]))
+                    await send_announcement(peer_id, "📣 ОБЪЯВЛЕНИЕ ПРОЕКТА", txt)
+                    sent.append((index, chat_title))
+                except Exception as exc:
+                    logging.error("Global broadcast failed for peer %s: %s", peer_id, exc)
+                    failed.append((index, chat_title, str(exc)[:120]))
+                await asyncio.sleep(0.20)
+            lines = [f"Всего подключено: {len(chats)}", f"Успешно отправлено: {len(sent)}", f"Не доставлено: {len(failed)}"]
+            if failed:
+                lines.append("\n⚠️ Не доставлено:")
+                lines.extend([f"№{number} — {title}: {error}" for number, title, error in failed[:15]])
+            await send_log(f"[id{m.from_id}|Админ] выполнил общую рассылку во все чаты сети: {len(sent)}/{len(chats)}. Текст: {txt[:500]}")
+            await m.answer(global_ui_box("РАССЫЛКА ВО ВСЕ БЕСЕДЫ СЕТИ", lines))
     else:
         if cmd.startswith(("+", "-", "/", "!")):
             return await m.answer(f"❓ Команда «{cmd}» не найдена. Напишите +помощь для списка доступных команд.")
@@ -1778,10 +2124,30 @@ async def process_message(m: Message):
 @bot.on.chat_message()
 async def handler(m: Message):
     try:
+        # Внешний защитный барьер: замученный пользователь не может получить
+        # ни ответ на неизвестную команду, ни общий ответ об ошибке обработчика.
+        if is_user_muted_in_chat(m.peer_id, m.from_id):
+            try:
+                cmid = getattr(m, "conversation_message_id", None)
+                if cmid:
+                    await bot.api.messages.delete(
+                        peer_id=m.peer_id, cmids=[cmid], delete_for_all=True
+                    )
+            except Exception as exc:
+                logging.error(
+                    "Could not delete muted user's message %s in peer %s: %s",
+                    m.from_id, m.peer_id, exc
+                )
+            return
+
         await process_message(m)
     except Exception:
         logging.exception("Unhandled error while processing VK message")
+        # На случай ошибки в основном обработчике ещё раз проверяем мут:
+        # не отвечаем замученному участнику ни при каких командах.
         try:
+            if is_user_muted_in_chat(m.peer_id, m.from_id):
+                return
             await m.answer("⚠️ Команда не выполнена из-за внутренней ошибки. Ошибка записана в bot_errors.log; проверьте права бота и настройки команды.")
         except Exception:
             pass
