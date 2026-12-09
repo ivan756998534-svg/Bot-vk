@@ -1039,26 +1039,50 @@ async def process_message(m: Message):
 
 
     if not is_chat_active(cid):
-        if m.action and m.action.type.value == "chat_invite_user" and m.action.member_id and m.action.member_id < 0:
-            # Сохраняем приглашённую беседу как ожидающую активации.
-            # Никаких сообщений в эту беседу не отправляем: оператор сможет
-            # выполнить +чстарт P1 из отдельного управляющего чата.
-            # Событие может относиться к другой группе, поэтому перед записью
-            # проверяем, что VK действительно видит здесь наше сообщество.
-            connected_now, live_title, _mod_now, check_error = await inspect_vk_chat_access(cid)
-            if connected_now is False:
-                return
-            pending_title = live_title or await fetch_chat_title(cid)
-            cursor.execute(
-                "INSERT INTO pending_chats (chat_id, title, added_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, added_at=excluded.added_at",
-                (cid, pending_title, int(time.time()))
-            )
-            conn.commit()
-            logging.info(
-                "New chat stored as pending activation: peer=%s title=%s connection_check=%s error=%s",
-                cid, pending_title, connected_now, check_error
-            )
+        # НОВАЯ/НЕАКТИВИРОВАННАЯ БЕСЕДА.
+        # Раньше она попадала в pending_chats только при событии chat_invite_user.
+        # Если VK не прислал это событие или бот был обновлён уже после приглашения,
+        # чат оставался невидимым для +чаты. Теперь используем также первое
+        # обычное сообщение участника как сигнал для проверки присутствия сообщества.
+        #
+        # Ничего не отвечаем в неактивированной беседе: только проверяем через VK,
+        # действительно ли сообщество является её участником, и сохраняем её
+        # для удалённого запуска командой +чстарт P1 из управляющего чата.
+        is_invite_event = bool(
+            m.action
+            and getattr(getattr(m.action, "type", None), "value", None) == "chat_invite_user"
+            and getattr(m.action, "member_id", None)
+            and m.action.member_id < 0
+        )
+        is_chat_peer = isinstance(cid, int) and cid >= 2_000_000_000
+        is_human_message = getattr(m, "from_id", 0) > 0
+        if is_chat_peer and (is_invite_event or is_human_message):
+            cursor.execute("SELECT 1 FROM pending_chats WHERE chat_id = ?", (cid,))
+            already_pending = cursor.fetchone() is not None
+            if not already_pending:
+                connected_now, live_title, _mod_now, check_error = await inspect_vk_chat_access(cid)
+                if connected_now is True:
+                    pending_title = live_title or await fetch_chat_title(cid)
+                    cursor.execute(
+                        "INSERT INTO pending_chats (chat_id, title, added_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title",
+                        (cid, pending_title, int(time.time()))
+                    )
+                    conn.commit()
+                    logging.info(
+                        "Discovered inactive chat and stored as pending activation: peer=%s title=%s source=%s moderation=%s",
+                        cid, pending_title, "invite_event" if is_invite_event else "first_message", _mod_now
+                    )
+                elif connected_now is None:
+                    logging.warning(
+                        "Could not verify unactivated chat peer=%s; pending record not created: %s",
+                        cid, check_error
+                    )
+                else:
+                    logging.info(
+                        "Received event/message in peer=%s but VK says community is not a member; not adding to pending list.",
+                        cid
+                    )
         return
     sil, w_text, w_enabled, rules_text, links_text, acaps, aflood, alink, aclean_sys = get_chat_settings(cid)
 
@@ -1609,7 +1633,11 @@ async def process_message(m: Message):
                         mod_status = "права неизвестны"
                     lines.append(f"P{pending_index}. {shown_title}\n   ID: {pending_id}\n   {conn_status}\n   {mod_status}")
             else:
-                lines.append("\n🕓 Новых бесед, ожидающих активации, нет.")
+                lines.append(
+                    "\n🕓 Новых бесед, ожидающих активации, нет.\n"
+                    "Если сообщество уже добавлено в новую беседу, попросите любого участника "
+                    "отправить там одно сообщение и снова выполните +чаты здесь."
+                )
             return await m.answer(ui_box(
                 "🌐 БЕСЕДЫ СЕТИ И ПРАВА БОТА", lines,
                 "Активную беседу: -чат [номер]\nНовую беседу: +чстарт P1 (ответ появится только здесь)."
