@@ -664,18 +664,8 @@ def settings_panel_keyboard(target_cid: int):
         payload={"cmd": "chat_settings", "action": "texts", "target": target_cid}
     ))
     keyboard.row().add(Callback(
-        "⚖️ Наказания",
-        payload={"cmd": "chat_settings", "action": "penalties", "target": target_cid}
-    )).add(Callback(
-        "⛔ Баны чата",
-        payload={"cmd": "chat_settings", "action": "local_bans", "target": target_cid}
-    ))
-    keyboard.row().add(Callback(
-        "🌐 ГБАНЫ сети",
-        payload={"cmd": "chat_settings", "action": "global_bans", "target": target_cid}
-    )).add(Callback(
-        "📖 Правила беседы",
-        payload={"cmd": "chat_settings", "action": "rules", "target": target_cid}
+        "📚 Дополнительные разделы",
+        payload={"cmd": "chat_settings", "action": "more", "target": target_cid}
     ))
     keyboard.row().add(Callback(
         "🔄 Обновить",
@@ -800,6 +790,33 @@ def settings_subpage_keyboard(target_cid: int, action: str):
     return keyboard.get_json()
 
 
+def settings_more_keyboard(target_cid: int):
+    """Компактное второе меню, чтобы не перегружать основную клавиатуру VK."""
+    keyboard = Keyboard(one_time=False, inline=True)
+    keyboard.row().add(Callback(
+        "⚖️ Наказания",
+        payload={"cmd": "chat_settings", "action": "penalties", "target": target_cid},
+    )).add(Callback(
+        "⛔ Баны чата",
+        payload={"cmd": "chat_settings", "action": "local_bans", "target": target_cid},
+    ))
+    keyboard.row().add(Callback(
+        "🌐 ГБАНЫ сети",
+        payload={"cmd": "chat_settings", "action": "global_bans", "target": target_cid},
+    )).add(Callback(
+        "📖 Правила беседы",
+        payload={"cmd": "chat_settings", "action": "rules", "target": target_cid},
+    ))
+    keyboard.row().add(Callback(
+        "⬅ Назад",
+        payload={"cmd": "chat_settings", "action": "refresh", "target": target_cid},
+    )).add(Callback(
+        "✖ Закрыть",
+        payload={"cmd": "chat_settings", "action": "close", "target": target_cid},
+    ))
+    return keyboard.get_json()
+
+
 async def open_settings_panel(m: Message, control_cid: int, target_cid: int):
     if target_cid != control_cid:
         if get_network_access(m.from_id) < 4:
@@ -811,26 +828,17 @@ async def open_settings_panel(m: Message, control_cid: int, target_cid: int):
         return await m.answer("❌ Панель настроек доступна с 2+ уровня.")
 
     panel_key = f"settings_panel:{control_cid}"
-    panel_text = settings_panel_text(target_cid)
-    panel_keyboard = settings_panel_keyboard(target_cid)
     old_row = cursor.execute("SELECT value FROM bot_config WHERE key = ?", (panel_key,)).fetchone()
     if old_row:
         try:
-            # Reuse the existing message: one VK API request instead of delete + send.
-            await bot.api.messages.edit(
-                peer_id=control_cid,
-                message_id=int(old_row[0]),
-                message=panel_text,
-                keyboard=panel_keyboard,
-            )
-            return True
+            await bot.api.messages.delete(message_ids=[int(old_row[0])], delete_for_all=True)
         except Exception as exc:
-            logging.info("Could not edit previous settings panel in peer %s: %s", control_cid, exc)
+            logging.info("Previous settings panel could not be deleted in peer %s: %s", control_cid, exc)
 
     sent = await bot.api.messages.send(
         peer_id=control_cid,
-        message=panel_text,
-        keyboard=panel_keyboard,
+        message=settings_panel_text(target_cid),
+        keyboard=settings_panel_keyboard(target_cid),
         random_id=0,
     )
     message_id = _field(sent, "message_id", sent)
@@ -3435,10 +3443,16 @@ async def settings_panel_callback(event: MessageEvent):
         conn.commit()
         logging.info("Settings panel toggle: user=%s peer=%s target=%s key=%s", user_id, control_peer, target_cid, key)
 
-    if action == "global_bans" and get_target_access(target_cid, user_id) < 3:
+    if action == "global_bans" and get_network_access(user_id) < 3:
         return await event.show_snackbar("Глобальный бан-лист доступен с сетевого ранга 3+")
 
-    if action == "texts":
+    if action == "more":
+        text_value = ui_box("📚 ДОПОЛНИТЕЛЬНЫЕ НАСТРОЙКИ", [
+            "Выберите нужный раздел:",
+            "Наказания игроков, список банов текущей беседы, ГБАНЫ всей сети или правила беседы."
+        ])
+        keyboard = settings_more_keyboard(target_cid)
+    elif action == "texts":
         text_value = settings_texts_page(target_cid)
         keyboard = (
             Keyboard(one_time=False, inline=True)
@@ -3483,14 +3497,18 @@ async def handler(m: Message):
             return
 
         await process_message(m)
-    except Exception:
+    except Exception as exc:
         logging.exception("Unhandled error while processing VK message")
         # На случай ошибки в основном обработчике ещё раз проверяем мут:
         # не отвечаем замученному участнику ни при каких командах.
         try:
             if is_user_muted_in_chat(m.peer_id, m.from_id):
                 return
-            await m.answer("⚠️ Команда не выполнена из-за внутренней ошибки. Ошибка записана в bot_errors.log; проверьте права бота и настройки команды.")
+            error_hint = str(exc).replace(TOKEN, "[токен скрыт]")[:180]
+            await m.answer(
+                "⚠️ Команда не выполнена из-за внутренней ошибки. "
+                f"Тип: {type(exc).__name__}. Подробности: {error_hint or 'см. bot_errors.log'}."
+            )
         except Exception:
             pass
 
