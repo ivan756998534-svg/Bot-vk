@@ -614,11 +614,15 @@ CHAT_SETTING_FIELDS = {
 }
 
 
-def settings_panel_text(target_cid: int) -> str:
-    values = get_chat_settings(target_cid)
+def settings_panel_text(target_cid: int, values=None, target_title=None) -> str:
+    # При открытии панели настройки и заголовок читаются один раз и
+    # повторно используются при построении текста и клавиатуры.
+    if values is None:
+        values = get_chat_settings(target_cid)
+    if target_title is None:
+        title_row = cursor.execute("SELECT title FROM known_chats WHERE chat_id = ?", (target_cid,)).fetchone()
+        target_title = first(title_row) if title_row else f"Беседа {target_cid}"
     silence, welcome_text, welcome_enabled, rules_text, links_text, anticaps, antiflood, antilink, autoclean = values
-    title_row = cursor.execute("SELECT title FROM known_chats WHERE chat_id = ?", (target_cid,)).fetchone()
-    target_title = first(title_row) if title_row else f"Беседа {target_cid}"
     states = {
         "silence": silence,
         "anticaps": anticaps,
@@ -639,8 +643,9 @@ def settings_panel_text(target_cid: int) -> str:
     return ui_box("⚙️ НАСТРОЙКИ ЧАТА", rows)
 
 
-def settings_panel_keyboard(target_cid: int):
-    values = get_chat_settings(target_cid)
+def settings_panel_keyboard(target_cid: int, values=None):
+    if values is None:
+        values = get_chat_settings(target_cid)
     silence, welcome_text, welcome_enabled, rules_text, links_text, anticaps, antiflood, antilink, autoclean = values
     states = {
         "silence": silence,
@@ -817,38 +822,77 @@ def settings_more_keyboard(target_cid: int):
     return keyboard.get_json()
 
 
-async def open_settings_panel(m: Message, control_cid: int, target_cid: int):
+async def open_settings_panel(m: Message, control_cid: int, target_cid: int, caller_access=None):
+    panel_started = time.perf_counter()
     if target_cid != control_cid:
         if get_network_access(m.from_id) < 4:
             return await m.answer("❌ Управлять настройками другой беседы можно с сетевого ранга 4+.")
-        cursor.execute("SELECT 1 FROM known_chats WHERE chat_id = ?", (target_cid,))
-        if cursor.fetchone() is None:
+        cursor.execute("SELECT title FROM known_chats WHERE chat_id = ?", (target_cid,))
+        title_row = cursor.fetchone()
+        if title_row is None:
             return await m.answer("⚠️ Такой беседы нет в списке +чаты.")
-    elif get_target_access(control_cid, m.from_id) < 2:
-        return await m.answer("❌ Панель настроек доступна с 2+ уровня.")
+        target_title = first(title_row) or f"Беседа {target_cid}"
+    else:
+        effective_access = caller_access if caller_access is not None else get_target_access(control_cid, m.from_id)
+        if effective_access < 2:
+            return await m.answer("❌ Панель настроек доступна с 2+ уровня.")
+        title_row = cursor.execute(
+            "SELECT title FROM known_chats WHERE chat_id = ?", (target_cid,)
+        ).fetchone()
+        target_title = first(title_row) if title_row else f"Беседа {target_cid}"
 
+    # Один запрос к SQLite для значений; передаём их обоим рендерам.
+    values = get_chat_settings(target_cid)
+    panel_message = settings_panel_text(target_cid, values, target_title)
+    panel_keyboard = settings_panel_keyboard(target_cid, values)
     panel_key = f"settings_panel:{control_cid}"
-    old_row = cursor.execute("SELECT value FROM bot_config WHERE key = ?", (panel_key,)).fetchone()
-    if old_row:
+    old_row = cursor.execute(
+        "SELECT value FROM bot_config WHERE key = ?", (panel_key,)
+    ).fetchone()
+
+    # Повторное открытие: редактируем существующую панель одним запросом VK,
+    # вместо последовательных delete + send. При первом открытии отправляем её.
+    if old_row and first(old_row):
         try:
-            await bot.api.messages.delete(message_ids=[int(old_row[0])], delete_for_all=True)
+            old_message_id = int(first(old_row))
+            await bot.api.messages.edit(
+                peer_id=control_cid,
+                message_id=old_message_id,
+                message=panel_message,
+                keyboard=panel_keyboard,
+            )
+            logging.info(
+                "Settings panel updated in %.3fs: peer=%s target=%s",
+                time.perf_counter() - panel_started, control_cid, target_cid
+            )
+            return old_message_id
         except Exception as exc:
-            logging.info("Previous settings panel could not be deleted in peer %s: %s", control_cid, exc)
+            logging.info(
+                "Could not edit old settings panel in peer %s; sending a new one: %s",
+                control_cid, exc
+            )
 
     sent = await bot.api.messages.send(
         peer_id=control_cid,
-        message=settings_panel_text(target_cid),
-        keyboard=settings_panel_keyboard(target_cid),
+        message=panel_message,
+        keyboard=panel_keyboard,
         random_id=0,
     )
     message_id = _field(sent, "message_id", sent)
     if isinstance(message_id, (list, tuple)) and message_id:
         message_id = message_id[0]
     try:
-        cursor.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)", (panel_key, str(int(message_id))))
+        cursor.execute(
+            "INSERT OR REPLACE INTO bot_config (key, value) VALUES (?, ?)",
+            (panel_key, str(int(message_id)))
+        )
         conn.commit()
     except (TypeError, ValueError):
         logging.warning("Could not persist settings panel message id in peer %s", control_cid)
+    logging.info(
+        "Settings panel sent in %.3fs: peer=%s target=%s",
+        time.perf_counter() - panel_started, control_cid, target_cid
+    )
     return sent
 
 
@@ -1693,7 +1737,13 @@ async def process_message(m: Message):
         not is_command_token(cmd_pre) or cmd_pre not in SUPPORTED_COMMANDS
     ):
         return
-    _, _, acc_pre, _, _, _, _, _, _ = get_user(cid, m.from_id) if m.from_id > 0 else ("", "", 0, 0, 0, 0, 0, 0, 0)
+    # Предварительный ранг нужен только веткам активации/одобрения беседы.
+    # Не делаем этот дополнительный запрос к SQLite на каждой обычной команде.
+    activation_commands = {"+одобрить", "+чат", "+активировать", "+старт", "старт", "/start", "начать", "-одобрить"}
+    if m.from_id > 0 and cmd_pre in activation_commands:
+        _, _, acc_pre, _, _, _, _, _, _ = get_user(cid, m.from_id)
+    else:
+        acc_pre = 0
     if cmd_pre in ["+заявка", "+подключить"]:
         if is_chat_active(cid):
             return await m.answer("✅ Эта беседа уже привязана к объединению проекта.")
@@ -1988,7 +2038,7 @@ async def process_message(m: Message):
             if number < 1 or number > len(rows):
                 return await m.answer(f"⚠️ Неверный номер. В списке +чаты сейчас {len(rows)} бесед.")
             target_cid = rows[number - 1][0]
-        return await open_settings_panel(m, cid, target_cid)
+        return await open_settings_panel(m, cid, target_cid, caller_access=acc)
 
     if not cmd.startswith(("+", "/", "!", "-")):
         return
