@@ -23,8 +23,8 @@ def moscow_logging_time(timestamp):
     return datetime.fromtimestamp(timestamp, MSK).timetuple()
 
 # --- Настройки VK ---
-# Токен берётся из переменной BotHost VK_BOT_TOKEN или из приватного token.txt.
-TOKEN = os.environ.get("VK_BOT_TOKEN", "").strip()
+# Используется прежний токен сообщества из исходного файла.
+TOKEN = os.environ.get("VK_BOT_TOKEN", "vk1.a.wRLD9d0-BY9Oqv4RDMCwnxYHuUInwhyuU1xrgBaNFS_N4cUr0AYRPN9bMFg9Sp8Ft77yW4rrJ8edIjFWFLc7bHWLBnaznu2yaZnRegXulkesm9ylnZEF7XKZic-CCHUwWZ6HerFlnx8-ipesHpqQc0a4GVuOrS3NHBfz-5wzfWEpMnPzFvc2YL2gXV4RasXEFiVO0U5GZJw-RTAKIe_aEA").strip()
 if not TOKEN:
     token_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token.txt")
     if os.path.isfile(token_file):
@@ -301,7 +301,7 @@ HELP_DICT = {
     "ник": "🏷️ +ник [@игрок] [Ник]\nУстанавливает игровой ник участнику в текущей беседе.",
     "гник": "💠 +гник [@игрок] [Ник]\nУстанавливает ник сразу во всех беседах. Снять: -гник @игрок",
     "срок": "⏳ +срок [@игрок] [30д|4ч|25м|45с] / -срок [@игрок]\nЛокальный срок должности. По окончании должность снимается, игрок исключается из этой беседы. Список: +сроки.",
-    "гсрок": "🌐 +гсрок [@игрок] [30д|4ч|25м|45с] / -гсрок [@игрок] / +гсроки\nПо окончании глобальная должность снимается, игрок исключается из всех подключённых бесед. Итог отправляется владельцу в ЛС.",
+    "гсрок": "🌐 +гсрок [@игрок] [30д|4ч|25м|45с] / -гсрок [@игрок] / +гсроки\nПо окончании глобальная должность снимается, игрок исключается из всех подключённых бесед. Итог отправляется в управляющую беседу.",
     "аудит": "📚 +аудит\nПоследние административные события: сроки и изменения должностей.",
     "напомнить": "⏰ +напомнить [срок] [текст]\nПример: +напомнить 30м Проверить заявки. Поддерживаются секунды, минуты, часы и дни.",
     "напоминания": "🗓️ +напоминания\nПоказывает ваши напоминания в этой беседе. Администраторы видят все.",
@@ -317,7 +317,7 @@ HELP_DICT.update({
     "сеть": "🌐 +сеть\nОбщая сводка по всей сети: число бесед, игроков в базе, глобал-банов, состава и состояние мониторинга форума (4+ ур.).",
     "мут": "🔇 +мут [@игрок] [срок] [причина]\nПримеры: +мут @durov 30м Флуд | +мут @durov 30 минут Флуд | +мут @durov 2ч Спам. Число без суффикса — минуты.",
     "чрассылка": "📣 +чрассылка 1 2 3 [текст] — объявление только в выбранные беседы. Пример: +чрассылка 1 3 Важная информация.",
-    "чстарт": "🚀 +чстарт P1 — удалённо активирует новую беседу, ожидающую запуска. Ответ приходит в беседу, откуда вызвана команда.",
+    "чстарт": "🚀 +чстарт P1 — удалённо активирует новую беседу, ожидающую запуска. Ответ будет только в текущей подключённой беседе.",
     "чаты": "🌐 +чаты — список подключённых бесед, проверка присутствия бота и выданной ему модерации.",
     "пред": "⚠️ +пред [@игрок] [причина]\nВыдаёт устное предупреждение (2 преда = 1 выговор).",
     "выг": "📛 +выг [@игрок] [причина]\nВыдаёт строгий выговор (3 выговора = автокик).",
@@ -634,6 +634,7 @@ def settings_panel_text(target_cid: int) -> str:
         "",
         "Нажмите кнопку, чтобы переключить режим.",
         "Тексты: +приветствие [текст], +устправила [текст], +устссылки [текст].",
+        "Разделы ниже: наказания игроков, бан-листы и правила беседы.",
     ])
     return ui_box("⚙️ НАСТРОЙКИ ЧАТА", rows)
 
@@ -663,6 +664,20 @@ def settings_panel_keyboard(target_cid: int):
         payload={"cmd": "chat_settings", "action": "texts", "target": target_cid}
     ))
     keyboard.row().add(Callback(
+        "⚖️ Наказания",
+        payload={"cmd": "chat_settings", "action": "penalties", "target": target_cid}
+    )).add(Callback(
+        "⛔ Баны чата",
+        payload={"cmd": "chat_settings", "action": "local_bans", "target": target_cid}
+    ))
+    keyboard.row().add(Callback(
+        "🌐 ГБАНЫ сети",
+        payload={"cmd": "chat_settings", "action": "global_bans", "target": target_cid}
+    )).add(Callback(
+        "📖 Правила беседы",
+        payload={"cmd": "chat_settings", "action": "rules", "target": target_cid}
+    ))
+    keyboard.row().add(Callback(
         "🔄 Обновить",
         payload={"cmd": "chat_settings", "action": "refresh", "target": target_cid}
     )).add(Callback(
@@ -679,10 +694,110 @@ def settings_texts_page(target_cid: int) -> str:
         f"Беседа: {target_title}",
         "Приветствие: +приветствие Добро пожаловать!",
         "Правила: +устправила [текст]",
+        "Показать правила участникам: +правила",
         "Ссылки: +устссылки [текст]",
         "Включить/выключить приветствие: +приветствие_вкл / +приветствие_выкл",
         "Удалить текст приветствия: -приветствие",
     ])
+
+
+def settings_subpage_text(target_cid: int, action: str) -> str:
+    """Формирует страницы наказаний, бан-листов и правил для панели текущего чата."""
+    title_row = cursor.execute("SELECT title FROM known_chats WHERE chat_id = ?", (target_cid,)).fetchone()
+    target_title = first(title_row) if title_row else f"Беседа {target_cid}"
+
+    if action == "penalties":
+        return ui_box("⚖️ НАКАЗАНИЯ ИГРОКОВ", [
+            f"Беседа: {target_title}",
+            "Мут (1+ ур.): +мут @игрок 30м Причина; снять: -мут @игрок.",
+            "Устное предупреждение (1+ ур.): +пред @игрок Причина; снять: -пред @игрок.",
+            "2 устных предупреждения автоматически превращаются в 1 выговор.",
+            "Выговор (2+ ур.): +выг @игрок Причина; снять: -выг @игрок. 3 выговора = автокик из этой беседы.",
+            "Бан только в этой беседе (2+ ур.): +бан @игрок 7д Причина; навсегда — без срока; снять: -бан @игрок.",
+            "Проверить игрока: +чекбан @игрок.",
+            "Списки: +мутлист, +преды, +выги, +баны.",
+            "Глобальный бан во всех подключённых беседах (3+ ур.): +гбан @игрок 7д Причина; снять: -гбан @игрок.",
+            "Список глобальных банов (3+ ур.): +гбаны.",
+            "Все сроки указываются как 30м, 2ч, 7д или 45с. Без срока бан действует навсегда.",
+        ])
+
+    if action == "rules":
+        values = get_chat_settings(target_cid)
+        rules_text = values[3] or "Правила не установлены."
+        return ui_box("📖 ПРАВИЛА БЕСЕДЫ", [
+            f"Беседа: {target_title}",
+            "Текущий текст правил:",
+            rules_text,
+            "Чтобы задать или заменить правила, отправьте: +устправила Здесь текст правил.",
+            "Участники читают сохранённый текст командой +правила.",
+            "Важно: «уст» здесь означает «установить». Это текст правил беседы, а не команда выдачи устного предупреждения.",
+        ])
+
+    if action == "local_bans":
+        now_ts = int(time.time())
+        cursor.execute(
+            "DELETE FROM local_bans WHERE chat_id = ? AND ban_until > 0 AND ban_until <= ?",
+            (target_cid, now_ts),
+        )
+        conn.commit()
+        cursor.execute(
+            "SELECT b.user_id, COALESCE(NULLIF(u.nickname, ''), 'Не установлен'), b.reason, b.ban_until "
+            "FROM local_bans b LEFT JOIN users u ON u.chat_id = b.chat_id AND u.user_id = b.user_id "
+            "WHERE b.chat_id = ? ORDER BY CASE WHEN b.ban_until = 0 THEN 1 ELSE 0 END, b.ban_until ASC LIMIT 25",
+            (target_cid,),
+        )
+        rows = cursor.fetchall()
+        if not rows:
+            body = [f"Беседа: {target_title}", "В этой беседе нет активных банов."]
+        else:
+            body = [f"Беседа: {target_title}"]
+            body.extend(
+                f"[id{uid}|{nickname}] · Осталось: {format_left(ban_until, now_ts)} · Причина: {reason or 'Не указана'}"
+                for uid, nickname, reason, ban_until in rows
+            )
+            if len(rows) == 25:
+                body.append("Показаны первые 25 записей.")
+        return ui_box("⛔ БАНЫ ТЕКУЩЕЙ БЕСЕДЫ", body)
+
+    if action == "global_bans":
+        now_ts = int(time.time())
+        cursor.execute("DELETE FROM global_bans WHERE ban_until > 0 AND ban_until <= ?", (now_ts,))
+        conn.commit()
+        cursor.execute(
+            "SELECT b.user_id, COALESCE(NULLIF(u.nickname, ''), 'Не установлен'), b.reason, b.ban_until "
+            "FROM global_bans b LEFT JOIN users u ON u.user_id = b.user_id AND u.chat_id = ? "
+            "ORDER BY CASE WHEN b.ban_until = 0 THEN 1 ELSE 0 END, b.ban_until ASC LIMIT 25",
+            (target_cid,),
+        )
+        rows = cursor.fetchall()
+        if not rows:
+            body = ["Глобальный бан-лист пуст."]
+        else:
+            body = [
+                f"[id{uid}|{nickname}] · Осталось: {format_left(ban_until, now_ts)} · Причина: {reason or 'Не указана'}"
+                for uid, nickname, reason, ban_until in rows
+            ]
+            if len(rows) == 25:
+                body.append("Показаны первые 25 записей.")
+        return ui_box("🌐 ГЛОБАЛЬНЫЕ БАНЫ СЕТИ", body)
+
+    return settings_panel_text(target_cid)
+
+
+def settings_subpage_keyboard(target_cid: int, action: str):
+    keyboard = Keyboard(one_time=False, inline=True)
+    keyboard.row().add(Callback(
+        "🔄 Обновить",
+        payload={"cmd": "chat_settings", "action": action, "target": target_cid},
+    )).add(Callback(
+        "⬅ Назад",
+        payload={"cmd": "chat_settings", "action": "refresh", "target": target_cid},
+    ))
+    keyboard.row().add(Callback(
+        "✖ Закрыть",
+        payload={"cmd": "chat_settings", "action": "close", "target": target_cid},
+    ))
+    return keyboard.get_json()
 
 
 async def open_settings_panel(m: Message, control_cid: int, target_cid: int):
@@ -696,17 +811,26 @@ async def open_settings_panel(m: Message, control_cid: int, target_cid: int):
         return await m.answer("❌ Панель настроек доступна с 2+ уровня.")
 
     panel_key = f"settings_panel:{control_cid}"
+    panel_text = settings_panel_text(target_cid)
+    panel_keyboard = settings_panel_keyboard(target_cid)
     old_row = cursor.execute("SELECT value FROM bot_config WHERE key = ?", (panel_key,)).fetchone()
     if old_row:
         try:
-            await bot.api.messages.delete(message_ids=[int(old_row[0])], delete_for_all=True)
-        except Exception:
-            logging.info("Previous settings panel could not be deleted in peer %s", control_cid)
+            # Reuse the existing message: one VK API request instead of delete + send.
+            await bot.api.messages.edit(
+                peer_id=control_cid,
+                message_id=int(old_row[0]),
+                message=panel_text,
+                keyboard=panel_keyboard,
+            )
+            return True
+        except Exception as exc:
+            logging.info("Could not edit previous settings panel in peer %s: %s", control_cid, exc)
 
     sent = await bot.api.messages.send(
         peer_id=control_cid,
-        message=settings_panel_text(target_cid),
-        keyboard=settings_panel_keyboard(target_cid),
+        message=panel_text,
+        keyboard=panel_keyboard,
         random_id=0,
     )
     message_id = _field(sent, "message_id", sent)
@@ -776,16 +900,13 @@ def record_admin_audit(chat_id: int, actor_id: int, action: str, target_id: int 
 
 
 async def send_global_command_notice(message_text: str):
-    """Отправляет уведомление об истечении глобального срока владельцу в ЛС."""
+    """Отправляет уведомление о глобальном событии владельцу в личные сообщения."""
     try:
         await bot.api.messages.send(peer_id=OWNER_ID, message=message_text, random_id=0)
         return True
     except Exception as exc:
         logging.exception("Could not send global notice to owner")
-        await send_log(
-            f"⚠️ Не удалось отправить владельцу уведомление о глобальном событии: "
-            f"{type(exc).__name__}: {exc}. Текст: {message_text[:700]}"
-        )
+        await send_log(f"⚠️ Не удалось отправить уведомление владельцу: {type(exc).__name__}: {exc}")
         return False
 
 
@@ -1662,7 +1783,7 @@ async def process_message(m: Message):
         #
         # Ничего не отвечаем в неактивированной беседе: только проверяем через VK,
         # действительно ли сообщество является её участником, и сохраняем её
-        # для удалённого запуска командой +чстарт P1 из любой подключённой беседы.
+        # для удалённого запуска командой +чстарт P1 из управляющего чата.
         is_invite_event = bool(
             m.action
             and getattr(getattr(m.action, "type", None), "value", None) == "chat_invite_user"
@@ -1849,6 +1970,8 @@ async def process_message(m: Message):
         target_cid = cid
         target_arg = nth(args, 1).strip().lstrip("№#") if cmd == "+настройки" else ""
         if target_arg:
+            if get_network_access(m.from_id) < 4:
+                return await m.answer("❌ Удалённые настройки других бесед доступны с сетевого ранга 4+.")
             if not target_arg.isdigit():
                 return await m.answer("⚠️ Укажите номер беседы из +чаты. Пример: +настройки 3")
             number = int(target_arg)
@@ -3023,7 +3146,7 @@ async def process_message(m: Message):
                 return await m.answer(ui_box(
                     "✅ БЕСЕДА УЖЕ АКТИВНА",
                     [f"Беседа {number_label}: {target_title}", "Повторная регистрация не требуется."],
-                    "Это сообщение отправлено в беседу, откуда вызвана команда."
+                    "Это сообщение отправлено только в управляющую беседу."
                 ))
 
             # Сохраняем активацию локально. В target_cid не вызываются m.answer,
@@ -3312,6 +3435,9 @@ async def settings_panel_callback(event: MessageEvent):
         conn.commit()
         logging.info("Settings panel toggle: user=%s peer=%s target=%s key=%s", user_id, control_peer, target_cid, key)
 
+    if action == "global_bans" and get_target_access(target_cid, user_id) < 3:
+        return await event.show_snackbar("Глобальный бан-лист доступен с сетевого ранга 3+")
+
     if action == "texts":
         text_value = settings_texts_page(target_cid)
         keyboard = (
@@ -3320,6 +3446,9 @@ async def settings_panel_callback(event: MessageEvent):
             .add(Callback("✖ Закрыть", payload={"cmd": "chat_settings", "action": "close", "target": target_cid}))
             .get_json()
         )
+    elif action in {"penalties", "local_bans", "global_bans", "rules"}:
+        text_value = settings_subpage_text(target_cid, action)
+        keyboard = settings_subpage_keyboard(target_cid, action)
     else:
         text_value = settings_panel_text(target_cid)
         keyboard = settings_panel_keyboard(target_cid)
