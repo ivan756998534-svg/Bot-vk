@@ -23,8 +23,8 @@ def moscow_logging_time(timestamp):
     return datetime.fromtimestamp(timestamp, MSK).timetuple()
 
 # --- Настройки VK ---
-# Используется прежний токен сообщества из исходного файла.
-TOKEN = os.environ.get("VK_BOT_TOKEN", "vk1.a.wRLD9d0-BY9Oqv4RDMCwnxYHuUInwhyuU1xrgBaNFS_N4cUr0AYRPN9bMFg9Sp8Ft77yW4rrJ8edIjFWFLc7bHWLBnaznu2yaZnRegXulkesm9ylnZEF7XKZic-CCHUwWZ6HerFlnx8-ipesHpqQc0a4GVuOrS3NHBfz-5wzfWEpMnPzFvc2YL2gXV4RasXEFiVO0U5GZJw-RTAKIe_aEA").strip()
+# Токен берётся из переменной BotHost VK_BOT_TOKEN или из приватного token.txt.
+TOKEN = os.environ.get("VK_BOT_TOKEN", "").strip()
 if not TOKEN:
     token_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "token.txt")
     if os.path.isfile(token_file):
@@ -301,11 +301,10 @@ HELP_DICT = {
     "ник": "🏷️ +ник [@игрок] [Ник]\nУстанавливает игровой ник участнику в текущей беседе.",
     "гник": "💠 +гник [@игрок] [Ник]\nУстанавливает ник сразу во всех беседах. Снять: -гник @игрок",
     "срок": "⏳ +срок [@игрок] [30д|4ч|25м|45с] / -срок [@игрок]\nЛокальный срок должности. По окончании должность снимается, игрок исключается из этой беседы. Список: +сроки.",
-    "гсрок": "🌐 +гсрок [@игрок] [30д|4ч|25м|45с] / -гсрок [@игрок] / +гсроки\nПо окончании глобальная должность снимается, игрок исключается из всех подключённых бесед. Итог отправляется в управляющую беседу.",
+    "гсрок": "🌐 +гсрок [@игрок] [30д|4ч|25м|45с] / -гсрок [@игрок] / +гсроки\nПо окончании глобальная должность снимается, игрок исключается из всех подключённых бесед. Итог отправляется владельцу в ЛС.",
     "аудит": "📚 +аудит\nПоследние административные события: сроки и изменения должностей.",
     "напомнить": "⏰ +напомнить [срок] [текст]\nПример: +напомнить 30м Проверить заявки. Поддерживаются секунды, минуты, часы и дни.",
     "напоминания": "🗓️ +напоминания\nПоказывает ваши напоминания в этой беседе. Администраторы видят все.",
-    "глобалчат": "🌐 +глобалчат / -глобалчат\nНазначает единственную беседу, в которой работают глобальные и межчатовые команды.",
     "напоминания": "🗓️ +напоминания\nПоказывает ваши напоминания в этой беседе. Администраторы видят все.",
     "приветствие": "✨ +приветствие [текст]\nЗадаёт приветствие. Вкл: +приветствие_вкл [№] | Выкл: +приветствие_выкл [№] | Переключить: +приветствие_режим [№] | Удалить текст: -приветствие [№]",
     "закреп": "📌 +закреп (ответом на сообщение) / -закреп\nЗакрепляет или открепляет сообщение в беседе."
@@ -318,7 +317,7 @@ HELP_DICT.update({
     "сеть": "🌐 +сеть\nОбщая сводка по всей сети: число бесед, игроков в базе, глобал-банов, состава и состояние мониторинга форума (4+ ур.).",
     "мут": "🔇 +мут [@игрок] [срок] [причина]\nПримеры: +мут @durov 30м Флуд | +мут @durov 30 минут Флуд | +мут @durov 2ч Спам. Число без суффикса — минуты.",
     "чрассылка": "📣 +чрассылка 1 2 3 [текст] — объявление только в выбранные беседы. Пример: +чрассылка 1 3 Важная информация.",
-    "чстарт": "🚀 +чстарт P1 — удалённо активирует новую беседу, ожидающую запуска. Ответ будет только в управляющем чате.",
+    "чстарт": "🚀 +чстарт P1 — удалённо активирует новую беседу, ожидающую запуска. Ответ приходит в беседу, откуда вызвана команда.",
     "чаты": "🌐 +чаты — список подключённых бесед, проверка присутствия бота и выданной ему модерации.",
     "пред": "⚠️ +пред [@игрок] [причина]\nВыдаёт устное предупреждение (2 преда = 1 выговор).",
     "выг": "📛 +выг [@игрок] [причина]\nВыдаёт строгий выговор (3 выговора = автокик).",
@@ -777,25 +776,16 @@ def record_admin_audit(chat_id: int, actor_id: int, action: str, target_id: int 
 
 
 async def send_global_command_notice(message_text: str):
-    """Отправляет глобальное уведомление в назначенную управляющую беседу."""
-    cursor.execute("SELECT value FROM bot_config WHERE key = 'global_command_chat'")
-    row = cursor.fetchone()
-    peer_value = first(row) if row else ""
-    if peer_value:
-        try:
-            await bot.api.messages.send(peer_id=int(peer_value), message=message_text, random_id=0)
-            return True
-        except Exception as exc:
-            logging.exception("Could not send global notice to peer %s", peer_value)
-            await send_log(f"⚠️ Не удалось отправить глобальное уведомление в чат {peer_value}: {type(exc).__name__}: {exc}")
-            return False
-    fallback = "⚠️ Единственный чат глобальных команд не настроен. Выполните +глобалчат в выбранной управляющей беседе.\n\n" + message_text
+    """Отправляет уведомление об истечении глобального срока владельцу в ЛС."""
     try:
-        await bot.api.messages.send(peer_id=OWNER_ID, message=fallback, random_id=0)
-        return False
-    except Exception:
-        logging.exception("Could not send global notice to owner fallback")
-        await send_log(fallback)
+        await bot.api.messages.send(peer_id=OWNER_ID, message=message_text, random_id=0)
+        return True
+    except Exception as exc:
+        logging.exception("Could not send global notice to owner")
+        await send_log(
+            f"⚠️ Не удалось отправить владельцу уведомление о глобальном событии: "
+            f"{type(exc).__name__}: {exc}. Текст: {message_text[:700]}"
+        )
         return False
 
 
@@ -927,7 +917,6 @@ ENGLISH_COMMANDS = {
     "+гбан": ("gban",),
     "+гсрок": ("gterm", "globalterm"),
     "+гсроки": ("gterms", "globalterms"),
-    "+глобалчат": ("globalchat", "setglobalchat"),
     "+аудит": ("audit", "auditlog"),
     "+гбаны": ("gbans", "globalbans"),
     "+гга": ("gga",),
@@ -1021,7 +1010,6 @@ ENGLISH_REMOVE_COMMANDS = {
     "-выг": ("unwarn", "unstrike", "clearstrike"),
     "-гбан": ("ungban", "unglobalban"),
     "-гсрок": ("ungterm", "unglobalterm", "removeglobalterm"),
-    "-глобалчат": ("unglobalchat", "removeglobalchat"),
     "-гник": ("ungnick", "removegnick"),
     "-закреп": ("unpin",),
     "-логчат": ("unlogchat", "stoplogchat"),
@@ -1081,7 +1069,6 @@ COMMAND_ALIASES.update({
     "+globalbans": "+гбаны", "+adminlist": "+админы",
     "-remind": "-напоминание", "/-remind": "-напоминание", "!-remind": "-напоминание",
     "-gterm": "-гсрок", "/-gterm": "-гсрок", "!-gterm": "-гсрок",
-    "-globalchat": "-глобалчат", "/-globalchat": "-глобалчат", "!-globalchat": "-глобалчат",
 })
 
 KNOWN_RU_COMMANDS = set()
@@ -1118,18 +1105,6 @@ def is_command_token(token: str) -> bool:
 # this check, so only handler names belong in this set.
 SUPPORTED_COMMANDS = set(ENGLISH_COMMANDS) | set(ENGLISH_REMOVE_COMMANDS)
 
-
-# These commands affect the whole connected network and work only in the one
-# management conversation configured with +глобалчат.
-GLOBAL_ONLY_COMMANDS = {
-    "+гник", "-гник", "+гснятьник", "+гбан", "-гбан", "+гкик", "+гбаны",
-    "+гмодер", "+гадмин", "+гга", "+гзга", "+гспец", "+гснять",
-    "+гсрок", "-гсрок", "+гсроки", "+гсостав", "+сеть", "+рассылка",
-    "+чрассылка", "+чстарт", "+чаты", "+списокчатов", "-чат", "+заявки",
-    "+чмодер", "+чадмин", "+чга", "+чзга", "+чспец", "+чснять",
-    "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат",
-    "+тестфорум", "+форумстатус", "+бэкап",
-}
 
 # Полный набор русских команд синхронизирован с реальными обработчиками выше.
 KNOWN_RU_COMMANDS.update(
@@ -1687,7 +1662,7 @@ async def process_message(m: Message):
         #
         # Ничего не отвечаем в неактивированной беседе: только проверяем через VK,
         # действительно ли сообщество является её участником, и сохраняем её
-        # для удалённого запуска командой +чстарт P1 из управляющего чата.
+        # для удалённого запуска командой +чстарт P1 из любой подключённой беседы.
         is_invite_event = bool(
             m.action
             and getattr(getattr(m.action, "type", None), "value", None) == "chat_invite_user"
@@ -1874,11 +1849,6 @@ async def process_message(m: Message):
         target_cid = cid
         target_arg = nth(args, 1).strip().lstrip("№#") if cmd == "+настройки" else ""
         if target_arg:
-            cursor.execute("SELECT value FROM bot_config WHERE key = 'global_command_chat'")
-            control_row = cursor.fetchone()
-            control_peer = int(first(control_row)) if control_row and first(control_row) else 0
-            if not control_peer or int(cid) != control_peer:
-                return await m.answer("🔒 Удалённые настройки других бесед доступны только из единственной управляющей беседы глобальных команд.")
             if not target_arg.isdigit():
                 return await m.answer("⚠️ Укажите номер беседы из +чаты. Пример: +настройки 3")
             number = int(target_arg)
@@ -1891,15 +1861,6 @@ async def process_message(m: Message):
 
     if not cmd.startswith(("+", "/", "!", "-")):
         return
-
-    if cmd in GLOBAL_ONLY_COMMANDS:
-        cursor.execute("SELECT value FROM bot_config WHERE key = 'global_command_chat'")
-        global_chat_row = cursor.fetchone()
-        global_control_peer = int(first(global_chat_row)) if global_chat_row and first(global_chat_row) else 0
-        if not global_control_peer:
-            return await m.answer("⚠️ Глобальные команды ещё не настроены. В нужной управляющей беседе владелец должен выполнить +глобалчат.")
-        if int(cid) != global_control_peer:
-            return await m.answer("🔒 Эта команда работает только в единственной управляющей беседе глобальных команд.")
 
     if m.from_id != OWNER_ID:
         cursor.execute("SELECT 1 FROM bot_blacklist WHERE user_id = ?", (m.from_id,))
@@ -1996,7 +1957,6 @@ async def process_message(m: Message):
                     "⚖️ Форум: +форумчат / -форумчат / +тестфорум / +форумстатус",
                     "🌐 Сеть: +сеть / +гсостав / +списокчатов",
                     "⏳ Глобальный срок: +гсрок [@игрок] [30д|4ч|25м|45с] / -гсрок / +гсроки — кик из всех подключённых бесед по окончании",
-                    "📣 +глобалчат / -глобалчат — единственная беседа для всех глобальных и межчатовых команд",
                     "📜 Логи и ЧС: +логчат, -логчат, +чсбота, -чсбота",
                     "📣 +чрассылка 1 2 3 [текст] — выбранные чаты | +рассылка [текст] — все чаты сети",
                     "💾 Владелец: +бэкап — скачать базу данных в ЛС"
@@ -2966,7 +2926,7 @@ async def process_message(m: Message):
                     f"Автоочистка: {'Вкл' if aclean_sys else 'Выкл'} | Антислив: Вкл"
                 ]
             ))
-    elif cmd in ["+приветствие", "+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка", "+чстарт", "+бэкап", "+глобалчат", "-глобалчат"]:
+    elif cmd in ["+приветствие", "+приветствие_режим", "+приветствие_вкл", "+приветствие_выкл", "-приветствие", "+устправила", "+устссылки", "+сбросстатистики", "+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка", "+чстарт", "+бэкап"]:
         if cmd == "+бэкап":
             if m.from_id != OWNER_ID:
                 return await m.answer("❌ Команда доступна только владельцу бота.")
@@ -3002,27 +2962,7 @@ async def process_message(m: Message):
                     f"Подробности записаны в bot_errors.log ({type(exc).__name__})."
                 )
 
-        req = 5 if cmd in ["+глобалчат", "-глобалчат"] else (4 if cmd in ["+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка"] else 3)
-        # Межчатовые команды можно выполнять из отдельной управляющей беседы:
-        # проверяем наивысший ранг во всей сети, а не только ранг в текущем чате.
-        if cmd in ["+глобалчат", "-глобалчат"]:
-            if m.from_id != OWNER_ID and get_network_access(m.from_id) < 5:
-                return await m.answer("❌ Настраивать управляющую беседу может только владелец или сотрудник 5 уровня.")
-            if cmd == "+глобалчат":
-                if not is_chat_active(cid):
-                    return await m.answer("⚠️ Сначала подключите эту беседу к сети командой +старт.")
-                cursor.execute("INSERT OR REPLACE INTO bot_config (key, value) VALUES ('global_command_chat', ?)", (str(cid),))
-                conn.commit()
-                record_admin_audit(cid, m.from_id, "Назначен единственный чат глобальных команд", 0, f"peer_id={cid}")
-                return await m.answer(global_ui_box("ЧАТ ГЛОБАЛЬНЫХ КОМАНД НАЗНАЧЕН", [
-                    f"Эта беседа ({cid}) стала единственным центром управления сетью.",
-                    "Глобальные, межчатовые и сетевые команды работают только здесь.",
-                    "В остальных беседах эти команды заблокированы."
-                ]))
-            cursor.execute("DELETE FROM bot_config WHERE key = 'global_command_chat'")
-            conn.commit()
-            record_admin_audit(cid, m.from_id, "Отключён единственный чат глобальных команд")
-            return await m.answer("✅ Центр управления отключён. Все глобальные и межчатовые команды заблокированы до повторной настройки +глобалчат.")
+        req = 4 if cmd in ["+чсбота", "-чсбота", "+логчат", "-логчат", "+форумчат", "-форумчат", "+тестфорум", "+форумстатус", "+рассылка", "+чрассылка"] else 3
 
         if cmd == "+чстарт":
             if get_network_access(m.from_id) < 4:
@@ -3083,7 +3023,7 @@ async def process_message(m: Message):
                 return await m.answer(ui_box(
                     "✅ БЕСЕДА УЖЕ АКТИВНА",
                     [f"Беседа {number_label}: {target_title}", "Повторная регистрация не требуется."],
-                    "Это сообщение отправлено только в управляющую беседу."
+                    "Это сообщение отправлено в беседу, откуда вызвана команда."
                 ))
 
             # Сохраняем активацию локально. В target_cid не вызываются m.answer,
